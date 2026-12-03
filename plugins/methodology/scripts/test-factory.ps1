@@ -274,6 +274,122 @@ Expect "no more than 5 proposals wait at once"    (F propose --file prop.txt) 1
 ExpectOutput "rejecting one makes room"           @('proposal', '2', '--reject', 'not needed') 'Proposal 2 rejected'
 
 Pop-Location
+
+# Faster checks (v0.1.27): an attempt runs only the test projects its changes reach, and a test that fails in a file
+# the task did not touch is re-run once alone. A fresh repo with fake projects, plus one real xUnit project.
+$dir2 = Join-Path ([IO.Path]::GetTempPath()) ("factory-fast-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory $dir2 | Out-Null
+Push-Location $dir2
+git init -q -b main
+git config user.email test@example.com
+git config user.name test
+New-Item -ItemType Directory .factory, specs, src/Core, src/Ui, tests/Core.Tests, tests/Ui.Tests | Out-Null
+Copy-Item $fc .factory/factory.cs
+function Proj($path, $refs) {
+    $items = ($refs | ForEach-Object { "<ProjectReference Include=`"$_`" />" }) -join ''
+    Set-Content $path "<Project><ItemGroup>$items</ItemGroup></Project>" -Encoding ascii
+}
+Proj src/Core/Core.csproj @()
+Proj src/Ui/Ui.csproj @('..\Core\Core.csproj')
+Proj tests/Core.Tests/Core.Tests.csproj @('..\..\src\Core\Core.csproj')
+Proj tests/Ui.Tests/Ui.Tests.csproj @('..\..\src\Ui\Ui.csproj')
+if ($onWindows) {
+    Set-Content full.cmd "@echo off`r`necho FULL CHECK" -Encoding ascii
+    Set-Content aff.cmd "@echo off`r`necho AFFECTED %*" -Encoding ascii
+    Set-Content .factory/config.json '{"check": ".\\full.cmd", "check_affected": ".\\aff.cmd {tests}"}' -Encoding ascii
+} else {
+    Set-Content full.sh "echo FULL CHECK" -Encoding ascii
+    Set-Content aff.sh 'echo AFFECTED $1' -Encoding ascii
+    Set-Content .factory/config.json '{"check": "sh full.sh", "check_affected": "sh aff.sh {tests}"}' -Encoding ascii
+}
+Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`nbin/`nobj/" -Encoding ascii
+$good2 = "Status: Approved 2026-10-23`n## Glossary`n| Term | Meaning |`n|---|---|`n| Ui | the window |`n## Differences from existing behaviour`nnone`n## Tasks"
+$t = "Tricky inputs: none (test)`nGap checklist: none (test)"
+Set-Content specs/001-fast.md "# Plan: fast`n$good2`n### Task 1: change`n$t`n### Task 2: flaky`n$t`n### Task 3: broken`n$t" -Encoding ascii
+
+# A real xUnit test that fails once (while the marker file exists), for the flaky re-run.
+$flakyProj = Test-Path env:FACTORY_TEST_SKIP_DOTNET_TESTS
+if (-not $flakyProj) {
+    New-Item -ItemType Directory tests/Flaky.Tests | Out-Null
+    Set-Content tests/Flaky.Tests/Flaky.Tests.csproj @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+</Project>
+'@ -Encoding ascii
+    Set-Content tests/Flaky.Tests/TimingTests.cs @'
+namespace Flaky.Tests;
+public class TimingTests
+{
+    [Xunit.Fact]
+    public void Sometimes()
+    {
+        var once = System.Environment.GetEnvironmentVariable("FLAKY_ONCE")!;
+        var always = System.Environment.GetEnvironmentVariable("FLAKY_ALWAYS")!;
+        if (System.IO.File.Exists(always)) throw new System.Exception("always fails");
+        if (System.IO.File.Exists(once)) { System.IO.File.Delete(once); throw new System.Exception("fails once"); }
+    }
+}
+'@ -Encoding ascii
+    $env:FLAKY_ONCE = Join-Path $dir2 'flaky-once'
+    $env:FLAKY_ALWAYS = Join-Path $dir2 'flaky-always'
+    dotnet build tests/Flaky.Tests -v q --nologo 2>&1 | Out-Null
+}
+git add -A; git commit -qm init
+F start specs/001-fast.md | Out-Null
+F red 1 --test "exit 1" | Out-Null
+
+Set-Content src/Ui/View.cs 'class View {}' -Encoding ascii
+$expectUi = if ($flakyProj) { '1 of 2 test projects \(Ui\.Tests\)' } else { '1 of 3 test projects \(Ui\.Tests\)' }
+ExpectOutput "a Ui change runs only the Ui tests" @('check', '1') $expectUi
+Expect "the affected command got the project" ((Get-Content .factory/last-check.txt -Raw) -match 'AFFECTED tests/Ui.Tests/Ui.Tests.csproj') $true
+Set-Content src/Core/Rule.cs 'class Rule {}' -Encoding ascii
+ExpectOutput "a Core change also runs the tests of projects that use Core" @('check', '1') 'Core\.Tests, Ui\.Tests'
+Set-Content Directory.Build.props '<Project />' -Encoding ascii
+ExpectOutput "a repo-wide file runs the full check" @('check', '1') 'Full check: Directory\.Build\.props is used by the whole repo'
+Remove-Item Directory.Build.props
+Expect "affected attempts are recorded" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[0].affected_checks -ge 2) $true
+
+if (-not $flakyProj) {
+    F check 1 | Out-Null
+    Expect "task 1 commits" (F commit 1) 0
+    Set-Content .factory/config.json '{"check": "dotnet test tests/Flaky.Tests"}' -Encoding ascii
+    git commit -qam "check runs the real test"
+    F red 2 --test "exit 1" | Out-Null
+    Set-Content src/Ui/Window.cs 'class Window {}' -Encoding ascii
+    New-Item flaky-once -ItemType File | Out-Null
+    ExpectOutput "a test that fails once in an untouched file is re-run and passes" @('check', '2') 'FLAKY: Flaky\.Tests\.TimingTests\.Sometimes'
+    Expect "the flaky pass is a first-try pass" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].attempts) 1
+    Expect "the flaky test is kept for the retro" ([bool]((Get-Content .factory/state.json -Raw | ConvertFrom-Json).flaky)) $true
+    Expect "task 2 commits" (F commit 2) 0
+    F red 3 --test "exit 1" | Out-Null
+    Set-Content src/Ui/Menu.cs 'class Menu {}' -Encoding ascii
+    New-Item flaky-always -ItemType File | Out-Null
+    Expect "a test that fails twice is a real failure" (F check 3) 1
+    Remove-Item flaky-always
+    Add-Content tests/Flaky.Tests/TimingTests.cs '// the task changed this file'
+    New-Item flaky-once -ItemType File | Out-Null
+    Expect "a failing test in a file the task changed is not re-run" (F check 3) 1
+    Remove-Item flaky-once -ErrorAction SilentlyContinue
+    F check 3 | Out-Null
+    Expect "task 3 commits" (F commit 3) 0
+    # finish runs the full check as the gate before the merge request: a new problem there stops the build.
+    if ($onWindows) {
+        Set-Content full.cmd "@echo off`r`necho error: new problem only the full check sees`r`nexit /b 1" -Encoding ascii
+        Set-Content .factory/config.json '{"check": ".\\full.cmd", "claude_md_check": false}' -Encoding ascii
+    } else {
+        Set-Content full.sh "echo 'error: new problem only the full check sees'`nexit 1" -Encoding ascii
+        Set-Content .factory/config.json '{"check": "sh full.sh", "claude_md_check": false}' -Encoding ascii
+    }
+    git add -A; git commit -qm "full check finds a problem"
+    Expect "finish stops on a new problem in the full check" (F finish) 2
+}
+Pop-Location
+
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
 else { Write-Host "`n$bad check(s) failed. Test repo left at $dir; send me the output." -ForegroundColor Red }
 

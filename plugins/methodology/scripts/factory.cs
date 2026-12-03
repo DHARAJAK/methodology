@@ -25,7 +25,9 @@
 //
 // .factory/config.json: "check" (required), "reviewer" (agent name), "host" ("gitlab" | "github", default
 // from the origin URL), "base" (branch PRs/MRs target, default "main"), "specs" (plan folder, default
-// "specs"), "adrs" (ADR folder for /spec and /build, default "docs/adr").
+// "specs"), "adrs" (ADR folder for /spec and /build, default "docs/adr"), "check_affected" (a check that runs only
+// some test projects: "{tests}" becomes their comma-separated .csproj paths; finish still runs "check"),
+// "flaky_rerun" (false: never re-run a failed test alone).
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- report [--days N] [--html] (summary; --html writes and opens a page with charts)
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
@@ -260,7 +262,22 @@ void Check(string taskId, string? testCmd)
         results.Add(("done-when test", tc == 0, tout));
         task["has_test"] = true;
     }
-    var (code, output) = Shell(Str(config, "check"));
+    // Faster checks (v0.1.27): with "check_affected" in config, an attempt runs only the test projects the task's
+    // changes can reach. finish still runs the full check once, and stops the build if it finds anything new.
+    var checkCmd = Str(config, "check");
+    var affectedCmd = config["check_affected"]?.GetValue<string>();
+    if (!string.IsNullOrWhiteSpace(affectedCmd))
+    {
+        var (tests, total, why) = AffectedTests(state);
+        if (tests != null)
+        {
+            checkCmd = affectedCmd.Replace("{tests}", string.Join(",", tests));
+            task["affected_checks"] = (task["affected_checks"]?.GetValue<int>() ?? 0) + 1;
+            Console.WriteLine($"Affected check: {tests.Count} of {total} test projects ({string.Join(", ", tests.Select(Path.GetFileNameWithoutExtension))}). The full check runs at finish.");
+        }
+        else Console.WriteLine($"Full check: {why}.");
+    }
+    var (code, output) = Shell(checkCmd);
     AddTestTime(task, clock);
     if (code == 0)
         results.Add(("check", true, output));
@@ -280,8 +297,22 @@ void Check(string taskId, string? testCmd)
         results.Add(("check vs baseline", newProblems.Count == 0 && !unrecognisedFailure, output));
     }
 
-    File.WriteAllText(LastCheckPath, string.Join("\n\n", results.Select(r => $"===== {r.Name} =====\n{r.Output}")));
     var passed = results.All(r => r.Ok);
+    // A test that fails in a file this task did not touch may be flaky (timing, load). Re-run just that test once:
+    // if it passes now, the attempt is not used up and the test is listed for the retro. Failing twice is a real failure.
+    List<string>? flaky = null;
+    if (!passed && config["flaky_rerun"]?.GetValue<bool>() != false)
+    {
+        flaky = FlakyRerun(string.Join("\n", results.Where(r => !r.Ok).Select(r => r.Output)), ChangedFiles(state));
+        if (flaky != null)
+        {
+            passed = true;
+            RecordFlaky(state, task, flaky);
+            results.Add(("flaky re-run", true, "Failed, then passed when re-run alone: " + string.Join(", ", flaky) +
+                "\nThe rest of the check after the tests did not run this time; finish runs the full check."));
+        }
+    }
+    File.WriteAllText(LastCheckPath, string.Join("\n\n", results.Select(r => $"===== {r.Name} =====\n{r.Output}")));
     task["last_check"] = new JsonObject { ["at"] = Now(), ["passed"] = passed };
 
     if (passed)
@@ -290,6 +321,8 @@ void Check(string taskId, string? testCmd)
         task["status"] = "passed";
         task["fingerprint"] = TreeFingerprint();
         Save(state);
+        if (flaky != null)
+            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in a file this task did not change, then passed when re-run alone. Recorded for the retro.");
         Console.WriteLine($"PASS: task {taskId} on attempt {attempts}. Now run: factory commit {taskId}");
         return;
     }
@@ -465,6 +498,27 @@ void Finish()
     var (code, output) = Shell(Str(config, "check"));
     var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
     var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
+    // The full check is the gate before the merge request (v0.1.27): attempts may have run only the affected
+    // tests, so anything new here stops the build. A failure in a test file this branch never touched gets one
+    // re-run alone first; if it passes, the whole check runs once more, because its later steps did not run.
+    if (status == "tasks-done" && newProblems > 0)
+    {
+        var branchFiles = Git("diff", "--name-only", $"{baseRef}...HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(f => f.Trim()).ToHashSet();
+        var flaky = config["flaky_rerun"]?.GetValue<bool>() != false ? FlakyRerun(output, branchFiles) : null;
+        if (flaky != null)
+        {
+            RecordFlaky(state, null, flaky);
+            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the full check, then passed alone. Running the full check once more.");
+            (code, output) = Shell(Str(config, "check"));
+            newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
+        }
+        if (newProblems > 0)
+        {
+            File.WriteAllText(LastCheckPath, "===== full check at finish =====\n" + output);
+            Stop(state, $"the full check before the merge request found {newProblems} new problem(s) that the task checks did not. See {LastCheckPath}.");
+        }
+    }
     var complexity = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count;
 
     var planCommits = Git("log", "--format=%cI", "--", plan).Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -502,6 +556,9 @@ void Finish()
         ["test_first_rate"] = Ratio(committed.Count(t => t["red"]?["test"] != null), committed.Count),
         ["review_findings"] = tasks.Sum(t => t["review_findings"]?.GetValue<int>() ?? 0),
         ["mechanical_failures"] = tasks.Sum(t => t["mechanical_failures"]?.GetValue<int>() ?? 0),
+        // Faster checks (v0.1.27): attempts that ran only the affected tests, and tests that failed then passed alone.
+        ["affected_checks"] = tasks.Sum(t => t["affected_checks"]?.GetValue<int>() ?? 0),
+        ["flaky_passes"] = (state["flaky"] as JsonArray)?.Count ?? 0,
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
         ["first_pass_rate_sonnet"] = FirstPassOn(tried, "sonnet"),
@@ -1268,6 +1325,11 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
             evidence++;
         }
     }
+    foreach (var f in state["flaky"]?.AsArray() ?? new JsonArray())
+    {
+        md.AppendLine($"- Flaky test ({(f!["task"] == null ? "full check at finish" : $"task {Str(f, "task")}")}): {Str(f, "test")} failed, then passed when re-run alone. Fix it (fake time, no shared state) before it hides a real bug.");
+        evidence++;
+    }
     if (unapproved.Count > 0) { md.AppendLine($"- Dependencies not in the plan: {string.Join(", ", unapproved)}"); evidence++; }
     if (docsWarning != null) { md.AppendLine($"- {docsWarning}"); evidence++; }
     if (evidence == 0) md.AppendLine("- Nothing failed.");
@@ -1558,6 +1620,119 @@ void FormatChangedFiles(JsonNode config, JsonNode state)
             : "Note: formatting the changed files failed; the check runs anyway.");
     }
     catch (System.ComponentModel.Win32Exception) { } // no dotnet on this machine: nothing to format with
+}
+
+// The files this task changed and has not committed yet (tracked changes plus new files), as repo paths.
+HashSet<string> ChangedFiles(JsonNode state)
+{
+    var leftOut = (state["left_out"]?.AsArray() ?? new JsonArray()).Select(n => n!.GetValue<string>()).ToHashSet();
+    return Git("diff", "--name-only", "HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        .Concat(Git("ls-files", "--others", "--exclude-standard").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        .Select(f => f.Trim()).Where(f => f != "" && !f.StartsWith("warning:") && !f.StartsWith(".factory/") && !leftOut.Contains(f))
+        .ToHashSet();
+}
+
+// Every .csproj in the repo (tracked or new), with its folder and the projects it references.
+Dictionary<string, (string Dir, HashSet<string> Refs, bool IsTest)> Projects()
+{
+    var files = Git("ls-files", "--cached", "--others", "--exclude-standard", "--", "*.csproj")
+        .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(f => f.Trim())
+        .Where(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) && File.Exists(f)).Distinct();
+    var result = new Dictionary<string, (string, HashSet<string>, bool)>(StringComparer.OrdinalIgnoreCase);
+    foreach (var proj in files)
+    {
+        var text = File.ReadAllText(proj);
+        var dir = Path.GetDirectoryName(proj)!.Replace('\\', '/');
+        var refs = Regex.Matches(text, @"<ProjectReference\s+Include=""([^""]+)""")
+            .Select(m => RepoPath(Path.Combine(dir == "" ? "." : dir, m.Groups[1].Value.Replace('\\', '/'))))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var isTest = Regex.IsMatch(text, @"Microsoft\.NET\.Test\.Sdk|<IsTestProject>\s*true", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(Path.GetFileName(proj), @"\.Tests?\.csproj$", RegexOptions.IgnoreCase);
+        result[proj] = (dir, refs, isTest);
+    }
+    return result;
+}
+
+// The project that owns a file: the one whose folder is the longest prefix of its path, or null (a repo-wide file).
+string? OwnerProject(string file, Dictionary<string, (string Dir, HashSet<string> Refs, bool IsTest)> projects) =>
+    projects.Where(p => p.Value.Dir == "" || file.StartsWith(p.Value.Dir + "/", StringComparison.OrdinalIgnoreCase))
+        .OrderByDescending(p => p.Value.Dir.Length).Select(p => p.Key).FirstOrDefault();
+
+// The test projects this task's changes can reach: the projects that own a changed file, plus every project that
+// references them, directly or not. Null (with the reason) means run the full check: a repo-wide file changed
+// (Directory.Build.props, global.json, a solution, a script), no test project is reached, or every one is.
+(List<string>? Tests, int Total, string Why) AffectedTests(JsonNode state)
+{
+    var projects = Projects();
+    var allTests = projects.Where(p => p.Value.IsTest).Select(p => p.Key).ToList();
+    if (allTests.Count == 0) return (null, 0, "no .NET test projects found");
+    var changed = ChangedFiles(state).Where(f => !f.EndsWith(".md", StringComparison.OrdinalIgnoreCase)).ToList();
+    if (changed.Count == 0) return (null, allTests.Count, "no code files changed");
+    var reached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (var f in changed)
+    {
+        var owner = OwnerProject(f, projects);
+        if (owner == null || projects[owner].Dir == "") return (null, allTests.Count, $"{f} is used by the whole repo");
+        reached.Add(owner);
+    }
+    // Walk the references backwards until nothing new is reached.
+    for (var grew = true; grew;)
+    {
+        grew = false;
+        foreach (var (proj, info) in projects)
+            if (!reached.Contains(proj) && info.Refs.Overlaps(reached)) { reached.Add(proj); grew = true; }
+    }
+    var tests = allTests.Where(reached.Contains).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
+    if (tests.Count == 0) return (null, allTests.Count, "no test project covers the changed files");
+    if (tests.Count == allTests.Count) return (null, allTests.Count, "every test project is affected");
+    return (tests, allTests.Count, "");
+}
+
+// Re-runs each failed .NET test once, alone, when the failure is in a test file outside `changed`. Returns the
+// tests when all of them pass this time (flaky), otherwise null: a real failure, or more than MaxFlakyTests failed,
+// or a failed test could not be matched to one file and project.
+List<string>? FlakyRerun(string output, HashSet<string> changed)
+{
+    const int MaxFlakyTests = 3; // more failures than this at once is not timing noise
+    var names = Regex.Matches(output, @"^\s*Failed\s+(?<n>[A-Za-z_][\w.]*)(?:\(.*?\))?\s+\[", RegexOptions.Multiline)
+        .Select(m => m.Groups["n"].Value).Distinct().ToList();
+    if (names.Count == 0 || names.Count > MaxFlakyTests) return null;
+    var projects = Projects();
+    var csFiles = Git("ls-files", "--", "*.cs").Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(f => f.Trim()).Where(File.Exists).ToList();
+    var runs = new List<(string Name, string Project)>();
+    foreach (var name in names)
+    {
+        var parts = name.Split('.');
+        if (parts.Length < 3) return null;
+        var cls = new Regex($@"\bclass\s+{Regex.Escape(parts[^2])}\b");
+        var files = csFiles.Where(f => cls.IsMatch(File.ReadAllText(f))).ToList();
+        var owners = files.Select(f => OwnerProject(f, projects)).Distinct().ToList();
+        if (files.Count == 0 || owners.Count != 1 || owners[0] == null || !projects[owners[0]!].IsTest) return null;
+        if (files.Any(changed.Contains)) return null; // the task changed this test's file: its failure is the task's
+        runs.Add((name, owners[0]!));
+    }
+    foreach (var (name, project) in runs)
+    {
+        Console.WriteLine($"Re-running {name} alone (it failed in a file this work did not change).");
+        var (rc, rout) = Run("dotnet", new[] { "test", project, "--no-build", "--filter", $"FullyQualifiedName={name}" });
+        // "No test matches" also exits 0: only a run that passed at least one test and failed none counts.
+        if (rc != 0 || !Regex.IsMatch(rout, @"Passed!\s+-\s+Failed:\s+0,\s+Passed:\s+[1-9]")) return null;
+    }
+    return runs.Select(r => r.Name).ToList();
+}
+
+// Keeps flaky tests on the build (for the retro and metrics) and in the shared loop folder (across builds).
+void RecordFlaky(JsonNode state, JsonNode? task, List<string> tests)
+{
+    Directory.CreateDirectory(LoopDir);
+    foreach (var test in tests)
+    {
+        var entry = new JsonObject { ["test"] = test, ["task"] = task == null ? null : Str(task, "id"), ["at"] = Now() };
+        Append(state, "flaky", entry);
+        File.AppendAllText(Path.Combine(LoopDir, "flaky.jsonl"),
+            new JsonObject { ["feature"] = Str(state, "feature"), ["test"] = test, ["at"] = Now() }.ToJsonString() + "\n");
+    }
+    Save(state);
 }
 
 // Names the kind of failure when it is only mechanical (no test failed), otherwise null.
