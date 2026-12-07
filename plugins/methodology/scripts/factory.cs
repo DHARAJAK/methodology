@@ -563,9 +563,13 @@ void Finish()
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
         ["first_pass_rate_sonnet"] = FirstPassOn(tried, "sonnet"),
         ["first_pass_rate_opus"] = FirstPassOn(tried, "opus"),
-        // Fable only runs as the last try, so count the tasks it rescued instead of a first-pass rate.
+        // Tasks that passed on a Fable try, whether Fable started them (hardest) or rescued them.
         ["attempts_fable"] = tried.Sum(t => AttemptsOn(t, "fable")),
         ["passed_on_fable"] = committed.Count(t => ((t["routes"] as JsonObject)?[t["attempts"]!.GetValue<int>().ToString()]?.GetValue<string>() ?? "").Contains("fable", StringComparison.OrdinalIgnoreCase)),
+        ["first_pass_rate_fable"] = FirstPassOn(tried, "fable"),
+        // Per model and effort (v0.1.28): tries on each setting, and the first-pass rate of tasks that started on it.
+        ["attempts_by_setting"] = BySetting(tried, t => (t["routes"] as JsonObject)?.Where(r => int.Parse(r.Key) <= t["attempts"]!.GetValue<int>()).Select(r => r.Value?.GetValue<string>() ?? "") ?? Enumerable.Empty<string>(), null),
+        ["first_pass_rate_by_setting"] = BySetting(tried, t => new[] { (t["routes"] as JsonObject)?["1"]?.GetValue<string>() ?? "" }, t => Str(t, "status") == "committed" && t["attempts"]!.GetValue<int>() == 1),
         ["secrets_caught"] = state["secrets_caught"]?.GetValue<int>() ?? 0,
         ["unapproved_deps"] = unapproved.Count,
         ["tokens_total"] = tokensTotal,
@@ -1063,11 +1067,15 @@ void TaskBrief(string taskId)
 }
 
 // Model routing: the plan's own task text decides how hard the task is, so the choice is the same every run.
-// Levels: 0 small (Sonnet, medium effort), 1 medium (Sonnet, high), 2 large (Opus, high), 3 last try (Fable, high).
-// Level 3 is only reached after a failed attempt; "fable": false in .factory/config.json uses Opus, xhigh instead
-// (for plans without Fable). Fable runs at high, not xhigh: xhigh costs about 4x more for no measured gain.
-// Each real failed attempt moves the next implementer one level up. "models": {"implementer": ...} in
-// .factory/config.json fixes the model; "model_routing": false turns sizing off (Sonnet, no effort set).
+// Four sizes, each with its own ladder of three tries (MaxAttempts). The size picks where a task starts; each real
+// failed attempt moves the next implementer one step along its ladder, always to a setting that thinks harder:
+//   small    Sonnet xhigh   -> Opus high   -> Fable high
+//   medium   Opus medium    -> Opus high   -> Fable high
+//   large    Opus high      -> Fable high  -> Fable xhigh
+//   hardest  Fable medium   -> Fable high  -> Fable xhigh
+// "fable": false in .factory/config.json (accounts without Fable) runs Opus instead: Fable medium as Opus high,
+// Fable high and xhigh as Opus xhigh. "models": {"implementer": ...} fixes the model and keeps the ladder's effort;
+// "model_routing": false turns sizing off (Sonnet, no effort set).
 (string Model, string? Effort, string Why) Route(JsonNode config, JsonNode task, string taskText)
 {
     var fixedModel = config["models"]?["implementer"]?.GetValue<string>();
@@ -1082,6 +1090,9 @@ void TaskBrief(string taskId)
     var table = Regex.IsMatch(taskText, @"\|\s*Input\s*\|\s*Output\s*\|", RegexOptions.IgnoreCase);
     var hard = Regex.Matches(taskText, @"\b(thread\w*|lock\w*|async|await|concurren\w*|race|deadlock|dispos\w*|cancel\w*|timer\w*|SIP|RTP|audio|NAudio|socket\w*|codec\w*)\b", RegexOptions.IgnoreCase)
         .Select(m => m.Value.ToLowerInvariant()).Distinct().ToList();
+    // Threads, media and network words: the work where a first try fails most. async, dispose, cancel and timers
+    // alone stay large, because nearly every task in an async codebase mentions them.
+    var strong = hard.Where(h => Regex.IsMatch(h, @"^(thread|locks?$|locking$|concurren|race$|deadlock|sip$|rtp$|audio$|naudio$|socket|codec)")).ToList();
     var why = new List<string>();
     var level = 0;
     if (hard.Count > 0) { level = 2; why.Add(string.Join(", ", hard.Take(3))); }
@@ -1093,11 +1104,23 @@ void TaskBrief(string taskId)
         if (table) why.Add("input/output table");
         if (tricky >= 2) why.Add($"{tricky} tricky scenarios");
     }
-    var size = new[] { "small", "medium", "large" }[level];
+    // Hardest: threads or media on top of a wide or tricky task, or a very wide task (8+ files, like a screen rebuild).
+    if (strong.Count > 0 && (projects > 1 || paths.Count >= 5 || tricky >= 2)) { level = 3; why.Add("threads or media in a wide task"); }
+    else if (paths.Count >= 8) { level = 3; why.Add("very wide task"); }
+    var size = new[] { "small", "medium", "large", "hardest" }[level];
     var failed = task["attempts"]!.GetValue<int>();
-    if (failed > 0) { level = Math.Min(3, level + failed); why.Add($"after {failed} failed attempt(s)"); }
+    var step = Math.Min(2, failed);
+    if (failed > 0) why.Add($"after {failed} failed attempt(s)");
+    (string, string)[][] ladders =
+    {
+        new[] { ("sonnet", "xhigh"), ("opus", "high"), ("fable", "high") },
+        new[] { ("opus", "medium"), ("opus", "high"), ("fable", "high") },
+        new[] { ("opus", "high"), ("fable", "high"), ("fable", "xhigh") },
+        new[] { ("fable", "medium"), ("fable", "high"), ("fable", "xhigh") },
+    };
+    var (model, effort) = ladders[level][step];
     var noFable = config["fable"] is JsonValue nf && nf.GetValueKind() == JsonValueKind.False;
-    var (model, effort) = level switch { 0 => ("sonnet", "medium"), 1 => ("sonnet", "high"), 2 => ("opus", "high"), _ => noFable ? ("opus", "xhigh") : ("fable", "high") };
+    if (noFable && model == "fable") (model, effort) = effort == "medium" ? ("opus", "high") : ("opus", "xhigh");
     if (fixedModel != null) { model = fixedModel; why.Add("model fixed in .factory/config.json"); }
     return (model, effort, $"{size} task{(why.Count > 0 ? ": " + string.Join(", ", why) : "")}");
 }
@@ -1118,7 +1141,9 @@ void RouteCommand(string taskId)
     var (model, effort, why) = Route(config, task, TaskText(state, taskId));
     var attempt = task["attempts"]!.GetValue<int>() + 1;
     var routes = task["routes"] as JsonObject ?? new JsonObject();
-    routes[attempt.ToString()] = model;
+    // "model effort", so finish can count attempts and first passes per setting (from v0.1.28); the model name alone
+    // still matches, so per-model counts work for old and new builds alike.
+    routes[attempt.ToString()] = effort != null ? $"{model} {effort}" : model;
     task["routes"] = routes;
     Save(state);
     Console.WriteLine($"model: {model}");
@@ -1573,6 +1598,18 @@ JsonNode? FirstPassOn(List<JsonNode> tried, string model)
 {
     var started = tried.Where(t => ((t["routes"] as JsonObject)?["1"]?.GetValue<string>() ?? "").Contains(model, StringComparison.OrdinalIgnoreCase)).ToList();
     return started.Count == 0 ? null : JsonValue.Create(Ratio(started.Count(t => Str(t, "status") == "committed" && t["attempts"]!.GetValue<int>() == 1), started.Count));
+}
+
+// Counts per "model effort" setting (only settings that name an effort, so builds before v0.1.28 give an empty
+// object). With passed: the share of the tasks that started on each setting that passed; without: the tries.
+JsonObject BySetting(List<JsonNode> tried, Func<JsonNode, IEnumerable<string>> settings, Func<JsonNode, bool>? passed)
+{
+    var result = new JsonObject();
+    var groups = tried.SelectMany(t => settings(t).Where(s => s.Contains(' ')).Select(s => (Setting: s, Task: t)))
+        .GroupBy(x => x.Setting).OrderBy(g => g.Key);
+    foreach (var g in groups)
+        result[g.Key] = passed == null ? JsonValue.Create(g.Count()) : JsonValue.Create(Ratio(g.Count(x => passed(x.Task)), g.Count()));
+    return result;
 }
 
 // Stashes the files a stopped build changed but never committed (not .factory/, not files left out at start).
