@@ -1126,6 +1126,8 @@ void TaskBrief(string taskId)
 }
 
 // Model routing: the plan's own task text decides how hard the task is, so the choice is the same every run.
+// Size (v0.1.30): large = async, dispose, cancel, timers, threads or media words, or 2+ non-test projects; medium = 3+
+// non-test files or an input/output table; hardest = threads or media across 2+ projects, or 8+ non-test files.
 // Four sizes, each with its own ladder of three tries (MaxAttempts). The size picks where a task starts; each real
 // failed attempt moves the next implementer one step along its ladder, always to a setting that thinks harder:
 //   small    Sonnet xhigh   -> Opus high   -> Fable high
@@ -1142,30 +1144,30 @@ void TaskBrief(string taskId)
         return (fixedModel ?? "sonnet", null, "model routing is off");
     var files = Regex.Match(taskText, @"\*\*Files:\*\*(.*)").Groups[1].Value;
     var paths = Regex.Matches(files, @"`([^`]+)`").Select(m => m.Groups[1].Value.Replace('\\', '/')).ToList();
-    // Projects touched, test projects left out (almost every task touches one).
-    var projects = paths.Where(p => !Regex.IsMatch(p, @"test", RegexOptions.IgnoreCase))
-        .Select(p => string.Join('/', p.Split('/').Take(Math.Max(1, p.Split('/').Length - 1)).Take(2))).Distinct().Count();
-    var tricky = Regex.Matches(taskText, @"Scenario:\s*Tricky", RegexOptions.IgnoreCase).Count;
+    // Test files and test projects are left out: every task adds tests, so counting them made every task look wide.
+    var src = paths.Where(p => !Regex.IsMatch(p, @"test", RegexOptions.IgnoreCase)).ToList();
+    var projects = src.Select(p => string.Join('/', p.Split('/').Take(Math.Max(1, p.Split('/').Length - 1)).Take(2))).Distinct().Count();
+    // Tricky scenarios do not count toward size (v0.1.30): the gap checklist gives every task several, so they no
+    // longer told hard tasks apart (build 107: every task came out hardest and started on Fable).
     var table = Regex.IsMatch(taskText, @"\|\s*Input\s*\|\s*Output\s*\|", RegexOptions.IgnoreCase);
     var hard = Regex.Matches(taskText, @"\b(thread\w*|lock\w*|async|await|concurren\w*|race|deadlock|dispos\w*|cancel\w*|timer\w*|SIP|RTP|audio|NAudio|socket\w*|codec\w*)\b", RegexOptions.IgnoreCase)
         .Select(m => m.Value.ToLowerInvariant()).Distinct().ToList();
     // Threads, media and network words: the work where a first try fails most. async, dispose, cancel and timers
     // alone stay large, because nearly every task in an async codebase mentions them.
-    var strong = hard.Where(h => Regex.IsMatch(h, @"^(thread|locks?$|locking$|concurren|race$|deadlock|sip$|rtp$|audio$|naudio$|socket|codec)")).ToList();
+    var strong = hard.Where(h => Regex.IsMatch(h, @"^(thread|locks?$|locking$|concurren|race$|deadlock|sip$|rtp$|audio$|naudio$|sockets?$|codecs?$)")).ToList();
     var why = new List<string>();
     var level = 0;
     if (hard.Count > 0) { level = 2; why.Add(string.Join(", ", hard.Take(3))); }
     if (projects > 1) { level = 2; why.Add($"{projects} projects"); }
-    if (level < 2 && (paths.Count >= 3 || table || tricky >= 2))
+    if (level < 2 && (src.Count >= 3 || table))
     {
         level = 1;
-        if (paths.Count >= 3) why.Add($"{paths.Count} files");
+        if (src.Count >= 3) why.Add($"{src.Count} files");
         if (table) why.Add("input/output table");
-        if (tricky >= 2) why.Add($"{tricky} tricky scenarios");
     }
-    // Hardest: threads or media on top of a wide or tricky task, or a very wide task (8+ files, like a screen rebuild).
-    if (strong.Count > 0 && (projects > 1 || paths.Count >= 5 || tricky >= 2)) { level = 3; why.Add("threads or media in a wide task"); }
-    else if (paths.Count >= 8) { level = 3; why.Add("very wide task"); }
+    // Hardest: threads or media across 2+ projects, or a very wide task (8+ non-test files, like a screen rebuild).
+    if (strong.Count > 0 && projects > 1) { level = 3; why.Add("threads or media across projects"); }
+    else if (src.Count >= 8) { level = 3; why.Add($"very wide task ({src.Count} files)"); }
     var size = new[] { "small", "medium", "large", "hardest" }[level];
     var failed = task["attempts"]!.GetValue<int>();
     var step = Math.Min(2, failed);

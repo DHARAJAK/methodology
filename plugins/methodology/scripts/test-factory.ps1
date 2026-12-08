@@ -474,6 +474,51 @@ public class T
     Pop-Location
 }
 
+# Task sizing (v0.1.30): only non-test files and projects count, and Tricky scenarios do not, so a task with many
+# Tricky scenarios or many test files is not sent to Fable. Hardest is threads or media across projects, or 8+ files.
+$dir4 = Join-Path ([IO.Path]::GetTempPath()) ("factory-size-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory $dir4 | Out-Null
+Push-Location $dir4
+git init -q -b main
+git config user.email test@example.com
+git config user.name test
+New-Item -ItemType Directory .factory, specs | Out-Null
+Copy-Item $fc .factory/factory.cs
+Set-Content .factory/config.json '{"check": "git --version"}' -Encoding ascii
+$tr = "Scenario: Tricky: a`nScenario: Tricky: b`nScenario: Tricky: c`nScenario: Tricky: d`nGap checklist: none (test)"
+$sizes = @"
+# Plan: sizes
+$good
+### Task 1: many tricky scenarios, one file
+**Files:** ``src/Core/A.cs``, ``tests/Core.Tests/ATests.cs``, ``tests/Core.Tests/A2Tests.cs``
+$tr
+### Task 2: three files
+**Files:** ``src/Core/B.cs``, ``src/Core/C.cs``, ``src/Core/D.cs``
+$tr
+### Task 3: dispose the player
+**Files:** ``src/Core/E.cs``
+$tr
+### Task 4: SIP retry in one project
+**Files:** ``src/Core/F.cs``, ``src/Core/G.cs``, ``tests/Core.Tests/FTests.cs``, ``tests/Core.Tests/GTests.cs``, ``tests/Core.Tests/HTests.cs``
+$tr
+### Task 5: lock shared by two projects
+**Files:** ``src/Core/I.cs``, ``src/Ui/J.cs``
+$tr
+### Task 6: screen rebuild
+**Files:** ``src/Ui/K1.cs``, ``src/Ui/K2.cs``, ``src/Ui/K3.cs``, ``src/Ui/K4.cs``, ``src/Ui/K5.cs``, ``src/Ui/K6.cs``, ``src/Ui/K7.cs``, ``src/Ui/K8.cs``
+$tr
+"@
+Set-Content specs/009-sizes.md $sizes -Encoding ascii
+git add -A; git commit -qm init
+Expect "a plan with every size starts" (F start specs/009-sizes.md) 0
+ExpectOutput "Tricky scenarios and test files do not make a task bigger" @('route', '1') 'model: sonnet\s+effort: xhigh'
+ExpectOutput "3 non-test files are medium" @('route', '2') 'model: opus\s+effort: medium'
+ExpectOutput "dispose makes a task large" @('route', '3') 'model: opus\s+effort: high'
+ExpectOutput "SIP in one project is large, not hardest" @('route', '4') 'model: opus\s+effort: high'
+ExpectOutput "a lock across two projects is hardest" @('route', '5') 'model: fable\s+effort: medium'
+ExpectOutput "8 non-test files are hardest" @('route', '6') 'model: fable\s+effort: medium'
+Pop-Location
+
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
 else { Write-Host "`n$bad check(s) failed. Test repo left at $dir; send me the output." -ForegroundColor Red }
 
