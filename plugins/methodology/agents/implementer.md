@@ -15,6 +15,7 @@ You build exactly one task from an approved plan. You start with a fresh context
    `dotnet run "<referee path>" -- red <task> --test "<command for your tests>"`
    - `RED`: go on.
    - Refused because the tests already pass: they do not test the new behaviour. Fix the tests, not the code.
+   - Keep tests fast: no real waits. Code that waits or times out takes a `TimeProvider`, and the test uses `FakeTimeProvider` and advances the clock. A passing test slower than the budget (2 s by default) fails the check with `SLOWTEST`; make it fast, and tag it `[Trait("Category", "Slow")]` only when it must use real time, a network or a UI. Each Slow tag is counted and listed in the merge request.
    - A task with no testable behaviour (for example, docs only): `red <task> --skip "<reason>"`. The reason is shown to the user.
 3. Write the smallest code that makes the test pass. Stay inside your task: no other tasks, nothing out of scope, no refactoring elsewhere, no new dependency unless the plan lists it.
 4. Run the referee with a command that runs only your tests:

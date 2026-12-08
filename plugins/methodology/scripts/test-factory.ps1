@@ -391,6 +391,89 @@ if (-not $flakyProj) {
 }
 Pop-Location
 
+# Fast stage (v0.1.29): a passing done-when test over the time budget fails the check (not counted as an attempt)
+# unless it is tagged Slow; check_fast runs every attempt and check_slow after it passes; a failing done-when test
+# stops the check there (fail fast). Needs real xUnit tests.
+if (-not (Test-Path env:FACTORY_TEST_SKIP_DOTNET_TESTS)) {
+    $dir3 = Join-Path ([IO.Path]::GetTempPath()) ("factory-budget-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory $dir3 | Out-Null
+    Push-Location $dir3
+    git init -q -b main
+    git config user.email test@example.com
+    git config user.name test
+    New-Item -ItemType Directory .factory, specs, src/Core, tests/P.Tests | Out-Null
+    Copy-Item $fc .factory/factory.cs
+    Set-Content src/Core/Core.csproj '<Project><ItemGroup></ItemGroup></Project>' -Encoding ascii
+    Set-Content tests/P.Tests/P.Tests.csproj @'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\..\src\Core\Core.csproj" /></ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+</Project>
+'@ -Encoding ascii
+    Set-Content tests/P.Tests/T.cs @'
+namespace P.Tests;
+public class T
+{
+    [Xunit.Fact] public void Waits() { System.Threading.Thread.Sleep(2500); }
+    [Xunit.Fact, Xunit.Trait("Category", "Slow")] public void TaggedWaits() { System.Threading.Thread.Sleep(2500); }
+    [Xunit.Fact] public void Broken() { if (System.IO.File.Exists(System.Environment.GetEnvironmentVariable("BROKEN")!)) throw new System.Exception("broken"); }
+}
+'@ -Encoding ascii
+    $env:BROKEN = Join-Path $dir3 'broken'
+    if ($onWindows) {
+        Set-Content full.cmd "@echo off`r`necho FULL CHECK" -Encoding ascii
+        Set-Content fast.cmd "@echo off`r`necho FAST %*" -Encoding ascii
+        Set-Content slow.cmd "@echo off`r`necho SLOW %*" -Encoding ascii
+        Set-Content .factory/config.json '{"check": ".\\full.cmd", "check_fast": ".\\fast.cmd {tests}", "check_slow": ".\\slow.cmd {tests}", "format": false}' -Encoding ascii
+    } else {
+        Set-Content full.sh "echo FULL CHECK" -Encoding ascii
+        Set-Content fast.sh 'echo FAST $1' -Encoding ascii
+        Set-Content slow.sh 'echo SLOW $1' -Encoding ascii
+        Set-Content .factory/config.json '{"check": "sh full.sh", "check_fast": "sh fast.sh {tests}", "check_slow": "sh slow.sh {tests}", "format": false}' -Encoding ascii
+    }
+    Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`nbin/`nobj/" -Encoding ascii
+    $good3 = "Status: Approved 2026-10-23`n## Glossary`n| Term | Meaning |`n|---|---|`n| Rule | a check |`n## Differences from existing behaviour`nnone`n## Tasks"
+    $t3 = "Tricky inputs: none (test)`nGap checklist: none (test)"
+    Set-Content specs/001-budget.md "# Plan: budget`n$good3`n### Task 1: budget`n$t3`n### Task 2: fail fast`n$t3" -Encoding ascii
+    dotnet build tests/P.Tests -v q --nologo 2>&1 | Out-Null
+    git add -A; git commit -qm init
+    F start specs/001-budget.md | Out-Null
+    F red 1 --test "exit 1" | Out-Null
+    Set-Content src/Core/Rule.cs 'class Rule {}' -Encoding ascii
+    ExpectOutput "a done-when test over the time budget fails the check" @('check', '1', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Waits') 'slow test only\. Not counted as an attempt'
+    Expect "the slow test is named with the fix" ((Get-Content .factory/last-check.txt -Raw) -match 'SLOWTEST: P\.Tests\.T\.Waits') $true
+    Expect "an over-budget test is not an attempt" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[0].attempts) 0
+    ExpectOutput "a slow test tagged Slow passes the budget, then the fast and Slow stages run" @('check', '1', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.TaggedWaits') 'Running the tests tagged Slow'
+    $lc = Get-Content .factory/last-check.txt -Raw
+    Expect "the fast stage got the test projects" ($lc -match 'FAST tests/P\.Tests/P\.Tests\.csproj') $true
+    Expect "the Slow stage ran after it" ($lc -match 'SLOW tests/P\.Tests/P\.Tests\.csproj') $true
+    Expect "task 1 commits" (F commit 1) 0
+    F red 2 --test "exit 1" | Out-Null
+    Set-Content src/Core/Rule2.cs 'class Rule2 {}' -Encoding ascii
+    New-Item broken -ItemType File | Out-Null
+    ExpectOutput "a failing done-when test stops the check there" @('check', '2', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Broken') 'Fail fast'
+    Expect "the fast stage did not run" ((Get-Content .factory/last-check.txt -Raw) -match 'FAST ') $false
+    Expect "a fail-fast attempt still counts" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].attempts) 1
+    Remove-Item broken
+    Set-Content .factory/config.json ((Get-Content .factory/config.json -Raw).Replace('"format": false', '"format": false, "test_budget_seconds": 0, "claude_md_check": false')) -Encoding ascii
+    git commit -qam "budget off"
+    Set-Content tests/P.Tests/U.cs "namespace P.Tests;`npublic class U { [Xunit.Fact, Xunit.Trait(`"Category`", `"Slow`")] public void Real() { } }" -Encoding ascii
+    F red 2 --test "exit 1" | Out-Null
+    ExpectOutput "with the budget off, a slow untagged test passes" @('check', '2', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Waits') 'PASS: task 2'
+    Expect "the time per check step is recorded" ([bool]((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].step_seconds.done_when -ge 0)) $true
+    Expect "task 2 commits" (F commit 2) 0
+    F finish | Out-Null
+    $m = Get-Content .factory/metrics.jsonl | Select-Object -Last 1 | ConvertFrom-Json
+    Expect "finish counts the Slow tags the branch added" $m.slow_tags_added 1
+    Expect "finish records minutes per check step" ($null -ne $m.check_minutes_by_step.done_when) $true
+    Pop-Location
+}
+
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
 else { Write-Host "`n$bad check(s) failed. Test repo left at $dir; send me the output." -ForegroundColor Red }
 
