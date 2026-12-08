@@ -27,7 +27,10 @@
 // from the origin URL), "base" (branch PRs/MRs target, default "main"), "specs" (plan folder, default
 // "specs"), "adrs" (ADR folder for /spec and /build, default "docs/adr"), "check_affected" (a check that runs only
 // some test projects: "{tests}" becomes their comma-separated .csproj paths; finish still runs "check"),
-// "flaky_rerun" (false: never re-run a failed test alone).
+// "flaky_rerun" (false: never re-run a failed test alone), "check_fast" (v0.1.29: the per-attempt check with tests
+// tagged Slow left out, "{tests}" as above; all test projects when every one is reached), "check_slow" (the Slow tests
+// of the same projects, run once the fast check passes), "test_budget_seconds" (default 2, 0 = off: a passing
+// done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow).
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- report [--days N] [--html] (summary; --html writes and opens a page with charts)
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
@@ -258,30 +261,77 @@ void Check(string taskId, string? testCmd)
     var newProblemLines = new List<string>();
     if (testCmd != null)
     {
-        var (tc, tout) = Shell(testCmd);
+        var step = Stopwatch.StartNew();
+        var (tc, tout, overBudget) = DoneWhenTests(testCmd, BudgetSeconds(config));
+        AddStepTime(task, "done_when", step);
         results.Add(("done-when test", tc == 0, tout));
         task["has_test"] = true;
-    }
-    // Faster checks (v0.1.27): with "check_affected" in config, an attempt runs only the test projects the task's
-    // changes can reach. finish still runs the full check once, and stops the build if it finds anything new.
-    var checkCmd = Str(config, "check");
-    var affectedCmd = config["check_affected"]?.GetValue<string>();
-    if (!string.IsNullOrWhiteSpace(affectedCmd))
-    {
-        var (tests, total, why) = AffectedTests(state);
-        if (tests != null)
+        // Test time budget (v0.1.29): a passing done-when test slower than the budget must get faster (fake time,
+        // no real waits) or carry [Trait("Category", "Slow")], so the fast stage of every later check stays fast.
+        if (overBudget.Count > 0)
         {
-            checkCmd = affectedCmd.Replace("{tests}", string.Join(",", tests));
-            task["affected_checks"] = (task["affected_checks"]?.GetValue<int>() ?? 0) + 1;
-            Console.WriteLine($"Affected check: {tests.Count} of {total} test projects ({string.Join(", ", tests.Select(Path.GetFileNameWithoutExtension))}). The full check runs at finish.");
+            task["over_budget"] = (task["over_budget"]?.GetValue<int>() ?? 0) + 1;
+            results.Add(("test time budget", false, string.Join("\n", overBudget.Select(t =>
+                $"error SLOWTEST: {t.Name} took {t.Seconds:0.0} s, over the {BudgetSeconds(config):0.#} s budget. Use fake time (FakeTimeProvider) instead of real waits, or tag it [Trait(\"Category\", \"Slow\")] if it must be slow."))));
         }
-        else Console.WriteLine($"Full check: {why}.");
     }
-    var (code, output) = Shell(checkCmd);
-    AddTestTime(task, clock);
-    if (code == 0)
-        results.Add(("check", true, output));
+    // Fail fast (v0.1.29): when the task's own tests fail, the rest of the check cannot pass, so it does not run.
+    var doneWhenFailed = results.Any(r => !r.Ok);
+    var (code, output) = (0, "");
+    if (doneWhenFailed)
+    {
+        task["fail_fast"] = (task["fail_fast"]?.GetValue<int>() ?? 0) + 1;
+        newProblemLines = results.Where(r => !r.Ok).SelectMany(r => ProblemLines(r.Output)).OrderBy(x => x).ToList();
+        Console.WriteLine("Fail fast: the done-when test did not pass, so the rest of the check was skipped.");
+        AddTestTime(task, clock);
+    }
     else
+    {
+        // Faster checks (v0.1.27): with "check_affected" in config, an attempt runs only the test projects the task's
+        // changes can reach. finish still runs the full check once, and stops the build if it finds anything new.
+        // Fast stage (v0.1.29): with "check_fast", every attempt runs that command instead (tests not tagged Slow), for
+        // the affected test projects or all of them; "check_slow" then runs the Slow tests once the fast stage passes.
+        var checkCmd = Str(config, "check");
+        var affectedCmd = config["check_affected"]?.GetValue<string>();
+        var fastCmd = config["check_fast"]?.GetValue<string>();
+        var slowCmd = config["check_slow"]?.GetValue<string>();
+        List<string>? stageTests = null;
+        if (!string.IsNullOrWhiteSpace(affectedCmd) || !string.IsNullOrWhiteSpace(fastCmd))
+        {
+            var (tests, total, why) = AffectedTests(state);
+            if (tests != null)
+            {
+                checkCmd = (fastCmd ?? affectedCmd)!.Replace("{tests}", string.Join(",", tests));
+                stageTests = tests;
+                task["affected_checks"] = (task["affected_checks"]?.GetValue<int>() ?? 0) + 1;
+                Console.WriteLine($"Affected check: {tests.Count} of {total} test projects ({string.Join(", ", tests.Select(Path.GetFileNameWithoutExtension))}). The full check runs at finish.");
+            }
+            else if (!string.IsNullOrWhiteSpace(fastCmd))
+            {
+                stageTests = AllTestProjects();
+                checkCmd = fastCmd.Replace("{tests}", string.Join(",", stageTests));
+                Console.WriteLine($"Fast check of all {stageTests.Count} test projects ({why}). Tests tagged Slow run after it passes; the full check runs at finish.");
+            }
+            else Console.WriteLine($"Full check: {why}.");
+            if (!string.IsNullOrWhiteSpace(fastCmd)) task["fast_checks"] = (task["fast_checks"]?.GetValue<int>() ?? 0) + 1;
+        }
+        var checkStep = Stopwatch.StartNew();
+        (code, output) = Shell(checkCmd);
+        AddStepTime(task, "check", checkStep);
+        if (code == 0 && !string.IsNullOrWhiteSpace(fastCmd) && !string.IsNullOrWhiteSpace(slowCmd) && stageTests != null)
+        {
+            var slowStep = Stopwatch.StartNew();
+            Console.WriteLine("Fast check passed. Running the tests tagged Slow in the same projects.");
+            var (sc, sout) = Shell(slowCmd.Replace("{tests}", string.Join(",", stageTests)));
+            AddStepTime(task, "slow", slowStep);
+            output += "\n===== tests tagged Slow =====\n" + sout;
+            if (sc != 0) code = sc;
+        }
+        AddTestTime(task, clock);
+    }
+    if (!doneWhenFailed && code == 0)
+        results.Add(("check", true, output));
+    else if (!doneWhenFailed)
     {
         var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
         var problems = ProblemLines(output);
@@ -559,6 +609,13 @@ void Finish()
         // Faster checks (v0.1.27): attempts that ran only the affected tests, and tests that failed then passed alone.
         ["affected_checks"] = tasks.Sum(t => t["affected_checks"]?.GetValue<int>() ?? 0),
         ["flaky_passes"] = (state["flaky"] as JsonArray)?.Count ?? 0,
+        // Fast stage (v0.1.29): minutes per task in each part of the check, done-when tests over the time budget,
+        // attempts that stopped at a failing done-when test, and attempts that ran the fast stage.
+        ["check_minutes_by_step"] = StepMinutes(tried),
+        ["over_budget"] = tasks.Sum(t => t["over_budget"]?.GetValue<int>() ?? 0),
+        ["fail_fast"] = tasks.Sum(t => t["fail_fast"]?.GetValue<int>() ?? 0),
+        ["fast_checks"] = tasks.Sum(t => t["fast_checks"]?.GetValue<int>() ?? 0),
+        ["slow_tags_added"] = SlowTagsAdded(baseRef),
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
         ["first_pass_rate_sonnet"] = FirstPassOn(tried, "sonnet"),
@@ -605,6 +662,8 @@ void Finish()
     foreach (var (k, v) in metrics) if (k != "feature" && k != "date") body.AppendLine($"| {k} | {v?.ToJsonString() ?? "n/a"} |");
     if (unapproved.Count > 0) body.AppendLine().AppendLine($"**Dependencies not in the plan:** {string.Join(", ", unapproved)}");
     if (docsWarning != null) body.AppendLine().AppendLine($"**Docs:** {docsWarning}");
+    if (Num(metrics["slow_tags_added"]) > 0)
+        body.AppendLine().AppendLine($"**Tests tagged Slow added:** {metrics["slow_tags_added"]}. They run once per task and at finish, not on every attempt.");
     body.AppendLine().AppendLine("### Code Evaluation").AppendLine().AppendLine("<filled in by /build>");
     File.WriteAllText(PrBodyPath, body.ToString());
 
@@ -1169,6 +1228,89 @@ void AddTestTime(JsonNode task, Stopwatch clock)
 {
     task["check_seconds"] = Math.Round(Num(task["check_seconds"]) + clock.Elapsed.TotalSeconds, 0);
     task["last_seen"] = Now();
+}
+
+// Seconds spent in each part of the check (v0.1.29): the done-when test, the check itself, the tests tagged Slow.
+// finish averages them per task, so a slow build shows which part grew.
+void AddStepTime(JsonNode task, string step, Stopwatch clock)
+{
+    var steps = task["step_seconds"] as JsonObject ?? new JsonObject();
+    steps[step] = Math.Round(Num(steps[step]) + clock.Elapsed.TotalSeconds, 0);
+    task["step_seconds"] = steps;
+}
+
+// Average minutes per tried task in each check step ("done_when", "check", "slow"); empty before v0.1.29.
+JsonObject StepMinutes(List<JsonNode> tried)
+{
+    var result = new JsonObject();
+    if (tried.Count == 0) return result;
+    foreach (var step in new[] { "done_when", "check", "slow" })
+        if (tried.Any(t => t["step_seconds"]?[step] != null))
+            result[step] = Math.Round(tried.Sum(t => Num(t["step_seconds"]?[step])) / tried.Count / 60, 1);
+    return result;
+}
+
+// Lines this branch added that tag a test [Trait("Category", "Slow")]: the escape from the time budget, kept visible.
+int SlowTagsAdded(string baseRef) =>
+    Git("diff", $"{baseRef}...HEAD", "--unified=0", "--", "*.cs").Split('\n')
+        .Count(l => l.StartsWith('+') && Regex.IsMatch(l, @"Trait\(\s*""Category""\s*,\s*""Slow""\s*\)"));
+
+// The per-test time budget from config ("test_budget_seconds", default 2; 0 turns it off).
+double BudgetSeconds(JsonNode config) =>
+    config["test_budget_seconds"] is JsonValue v && v.TryGetValue<double>(out var b) ? b : 2;
+
+// Every test project in the repo, for a fast check that reaches all of them.
+List<string> AllTestProjects() =>
+    Projects().Where(p => p.Value.IsTest).Select(p => p.Key).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
+
+// Runs the done-when test command. When it is a plain "dotnet test" (VSTest) with no logger of its own, it also
+// writes a trx file to a temp folder, and the passing tests slower than the budget are returned, except those
+// tagged [Trait("Category", "Slow")] (asked from the test runner with --list-tests, since trx files carry no traits).
+(int Code, string Output, List<(string Name, double Seconds)> OverBudget) DoneWhenTests(string testCmd, double budget)
+{
+    var none = new List<(string, double)>();
+    var parts = DirectDotnet(testCmd);
+    if (budget <= 0 || parts == null || parts.Count < 2 || !parts[1].Equals("test", StringComparison.OrdinalIgnoreCase)
+        || parts.Any(p => p is "-l" or "--report-trx" || p.StartsWith("--logger", StringComparison.OrdinalIgnoreCase)))
+    {
+        var (c, o) = Shell(testCmd);
+        return (c, o, none);
+    }
+    var dir = Path.Combine(Path.GetTempPath(), "factory-trx-" + Guid.NewGuid().ToString("N")[..8]);
+    try
+    {
+        var (code, output) = Run(parts[0], parts.Skip(1).Concat(new[] { "--logger", "trx", "--results-directory", dir }));
+        if (code != 0 || !Directory.Exists(dir)) return (code, output, none);
+        var slow = new List<(string Name, double Seconds)>();
+        foreach (var trx in Directory.GetFiles(dir, "*.trx", SearchOption.AllDirectories))
+        {
+            var doc = System.Xml.Linq.XDocument.Load(trx);
+            foreach (var r in doc.Descendants().Where(e => e.Name.LocalName == "UnitTestResult"))
+            {
+                if ((string?)r.Attribute("outcome") != "Passed") continue;
+                if (!TimeSpan.TryParse((string?)r.Attribute("duration") ?? "", System.Globalization.CultureInfo.InvariantCulture, out var d)) continue;
+                if (d.TotalSeconds > budget) slow.Add(((string?)r.Attribute("testName") ?? "?", d.TotalSeconds));
+            }
+        }
+        if (slow.Count == 0) return (code, output, none);
+        // Ask the runner which of these tests carry the Slow tag: the same projects, without the task's filter.
+        var listArgs = new List<string>();
+        for (var i = 1; i < parts.Count; i++)
+        {
+            if (parts[i] is "--filter" && i + 1 < parts.Count) { i++; continue; }
+            if (parts[i].StartsWith("--filter:", StringComparison.OrdinalIgnoreCase)) continue;
+            listArgs.Add(parts[i]);
+        }
+        if (!listArgs.Contains("--no-build")) listArgs.Add("--no-build");
+        listArgs.AddRange(new[] { "--list-tests", "--filter", "Category=Slow" });
+        var (_, listed) = Run(parts[0], listArgs);
+        var tagged = listed.Split('\n').Select(l => l.Trim()).ToHashSet();
+        return (code, output, slow.Where(t => !tagged.Contains(t.Name)).OrderByDescending(t => t.Seconds).ToList());
+    }
+    finally
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
 }
 
 double TaskMinutes(JsonNode t) =>
@@ -1776,6 +1918,7 @@ void RecordFlaky(JsonNode state, JsonNode? task, List<string> tests)
 string? MechanicalFailure(string output)
 {
     if (Regex.IsMatch(output, @"Failed!\s+-\s+Failed:|\[FAIL\]|^\s*Failed\s+\S+\s+\[", RegexOptions.Multiline)) return null;
+    if (Regex.IsMatch(output, @"\berror SLOWTEST\b")) return "slow test";
     if (Regex.IsMatch(output, @"being used by another process|\bMSB302[1-7]\b", RegexOptions.IgnoreCase)) return "locked file";
     if (Regex.IsMatch(output, @"\berror (CS|MSB|NETSDK)\d{4}\b")) return "build";
     if (Regex.IsMatch(output, @"\berror (WHITESPACE|ENDOFLINE|FINALNEWLINE|CHARSET|IDE0055)\b")) return "format";
