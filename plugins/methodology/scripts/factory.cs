@@ -5,34 +5,33 @@
 // failures, and refuses to commit work that has not passed the check.
 //
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- start  specs/001-cart.md
-//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- red    1 --test "dotnet test --filter AddBook" (must FAIL: test first)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- red    1 --test "dotnet test --filter AddBook" (must FAIL and run tests: test first)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- red    1 --skip "docs only"           (task needs no test)
-//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- check  1 --test "dotnet test --filter AddBook"
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- check  1   (runs red's test command, then the earlier tasks' tests)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- review 1 --pass | --fail "findings" (when config names a reviewer)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- commit 1 -m "add-to-cart button"
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- status
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- task   1   (only what task 1 needs from the plan: saves tokens per subagent)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- route  1   (model and effort for task 1's next implementer, from its size)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- final-check   (the full check once all tasks are committed; one repair try)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- stop "reason" (Code Evaluation failed: hand back to you)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- finish        (end of feature: metrics + PR body)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- open-pr [--dry-run] (GitHub PR or GitLab MR into the base branch)
-//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- decide --bucket spec-gap --change "..." --metric first_pass_rate [--where plugin]
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- decide --bucket context-gap --change "..." --metric first_pass_rate
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- decide --none "reason"   (the retro decision; start waits for it)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- note "finding" | note --file f (adds to the newest retro, for the next /spec)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- propose --file f   (a change to CLAUDE.md, rules or docs, with evidence)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- proposals [--count] (the ones waiting for you)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- proposal N --accept | --reject "reason" (accept always asks you)
-//
-// .factory/config.json: "check" (required), "reviewer" (agent name), "host" ("gitlab" | "github", default
-// from the origin URL), "base" (branch PRs/MRs target, default "main"), "specs" (plan folder, default
-// "specs"), "adrs" (ADR folder for /spec and /build, default "docs/adr"), "check_affected" (a check that runs only
-// some test projects: "{tests}" becomes their comma-separated .csproj paths; finish still runs "check"),
-// "flaky_rerun" (false: never re-run a failed test alone), "check_fast" (v0.1.29: the per-attempt check with tests
-// tagged Slow left out, "{tests}" as above; all test projects when every one is reached), "check_slow" (the Slow tests
-// of the same projects, run once the fast check passes), "test_budget_seconds" (default 2, 0 = off: a passing
-// done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow), "check_each_task"
-// (v0.1.32, default true; false: an attempt runs only the done-when tests and the full check runs once at finish).
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- report [--days N] [--html] (summary; --html writes and opens a page with charts)
+//
+// .factory/config.json: "check" (required: the full check, run once at the end), "reviewer" (agent name, per task;
+// leave it out to rely on the review of the whole feature), "host" ("gitlab" | "github", default from the origin URL),
+// "base" (branch PRs/MRs target, default "main"), "specs" (plan folder, default "specs"), "adrs" (ADR folder, default
+// "docs/adr"), "flaky_rerun" (false: never re-run a failed test alone), "test_budget_seconds" (default 2, 0 = off: a
+// passing done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow),
+// "feature_tests" (default true; false: an attempt does not re-run the earlier tasks' tests), "check_each_task"
+// (default false since v0.2.0; true: every attempt also runs the full check).
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
 // worktrees and never pushed. The next start refuses until 'decide' records what changes because of it.
@@ -48,6 +47,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 const int MaxAttempts = 3; // first try + 2 reworks (ADR-004)
+const int MaxFinalRepairs = 1; // repair tries after the full check finds new problems (v0.2.0)
 const int MaxMechanical = 5; // failures that are only build, format or a locked file: not attempts, but capped
 const int MaxPlanWords = 2500; // above this, start warns: every subagent pays for the shared sections
 const string Factory = ".factory";
@@ -78,7 +78,9 @@ string ProposalsPath = Path.Combine(LoopDir, "context-proposals.jsonl");
 const int MaxPendingProposals = 5; // more than this and nobody reads them
 // Metrics where higher is better; for every other number lower is better.
 string[] HigherIsBetter = { "first_pass_rate", "done_when_coverage", "test_first_rate", "first_pass_rate_sonnet", "first_pass_rate_opus" };
-string[] Buckets = { "spec-gap", "harness-gap", "rule-gap", "model-slip" };
+// The retro changes this repo's context only (v0.2.0): the plan, CLAUDE.md, .claude/rules/, folder CLAUDE.md files.
+// Ideas for the plugin itself are not retro decisions.
+string[] Buckets = { "spec-gap", "context-gap", "model-slip" };
 
 if (args.Length == 0) Usage();
 switch (args[0])
@@ -91,6 +93,7 @@ switch (args[0])
     case "status": Status(); break;
     case "task": if (args.Length < 2) Usage(); TaskBrief(args[1]); break;
     case "route": if (args.Length < 2) Usage(); RouteCommand(args[1]); break;
+    case "final-check": FinalCheckCommand(); break;
     case "finish": Finish(); break;
     case "open-pr": OpenPr(args.Contains("--dry-run")); break;
     case "note": if (args.Length < 2) Usage(); Note(NoteText()); break;
@@ -232,12 +235,26 @@ void Red(string taskId, string? testCmd, string? skipReason)
 
     Touch(task);
     var clock = Stopwatch.StartNew();
-    var (code, _) = Shell(testCmd);
+    var (code, output) = Shell(testCmd);
     AddTestTime(task, clock);
+    // A filter that matches nothing runs no test, and that proves nothing (v0.2.0): with dotnet test it even exits 0.
+    if (TestsRun(output) == 0)
+    {
+        Save(state);
+        Die($"the command ran no tests (\"{testCmd}\"). Check the filter and the project path, then run red again.");
+    }
     if (code == 0) { Save(state); Die("the tests passed before the code was written, so they do not test the new behaviour. Write a test that fails first."); }
-    task["red"] = new JsonObject { ["at"] = Now(), ["test"] = testCmd };
+    // The test files as they are now: check warns when they change afterwards (v0.2.0).
+    var testFiles = TestFilesNow(state);
+    task["red"] = new JsonObject
+    {
+        ["at"] = Now(),
+        ["test"] = testCmd,
+        ["test_files"] = new JsonArray(testFiles.Select(f => (JsonNode?)JsonValue.Create(f)).ToArray()),
+        ["tests_hash"] = FilesHash(testFiles),
+    };
     Save(state);
-    Console.WriteLine($"RED: task {taskId} has a failing test. Write the code, then run: factory check {taskId} --test \"{testCmd}\"");
+    Console.WriteLine($"RED: task {taskId} has a failing test. Write the code, then run: factory check {taskId}");
 }
 
 void Check(string taskId, string? testCmd)
@@ -258,108 +275,114 @@ void Check(string taskId, string? testCmd)
     var clock = Stopwatch.StartNew();
     FormatChangedFiles(config, state);
 
+    // The tests that must pass (v0.2.0): the command red saw fail, always, so the proof of red and the proof of green
+    // are the same tests. A different --test is run as well, never instead.
+    var redCmd = task["red"]?["test"]?.GetValue<string>();
+    var commands = new List<string>();
+    if (redCmd != null) commands.Add(redCmd);
+    if (testCmd != null && testCmd != redCmd)
+    {
+        commands.Add(testCmd);
+        if (redCmd != null) Console.WriteLine($"Note: --test differs from the command red recorded; both run (\"{redCmd}\" and \"{testCmd}\").");
+    }
+
     var results = new List<(string Name, bool Ok, string Output)>();
     var newProblemLines = new List<string>();
-    if (testCmd != null)
+    if (commands.Count > 0)
     {
         var step = Stopwatch.StartNew();
-        var (tc, tout, overBudget) = DoneWhenTests(testCmd, BudgetSeconds(config));
-        AddStepTime(task, "done_when", step);
-        results.Add(("done-when test", tc == 0, tout));
-        task["has_test"] = true;
-        // Test time budget (v0.1.29): a passing done-when test slower than the budget must get faster (fake time,
-        // no real waits) or carry [Trait("Category", "Slow")], so the fast stage of every later check stays fast.
-        if (overBudget.Count > 0)
+        foreach (var cmd in commands)
         {
-            task["over_budget"] = (task["over_budget"]?.GetValue<int>() ?? 0) + 1;
-            results.Add(("test time budget", false, string.Join("\n", overBudget.Select(t =>
-                $"error SLOWTEST: {t.Name} took {t.Seconds:0.0} s, over the {BudgetSeconds(config):0.#} s budget. Use fake time (FakeTimeProvider) instead of real waits, or tag it [Trait(\"Category\", \"Slow\")] if it must be slow."))));
+            var (tc, tout, overBudget) = DoneWhenTests(cmd, BudgetSeconds(config));
+            // A run that matched no test is not a pass: a mistyped filter would let every task through.
+            if (TestsRun(tout) == 0)
+            {
+                tc = 1;
+                tout += $"\nerror NOTESTS: \"{cmd}\" ran no tests. Fix the filter or the project path.";
+            }
+            results.Add(("done-when test", tc == 0, tout));
+            // Test time budget (v0.1.29): a passing done-when test slower than the budget must get faster (fake time,
+            // no real waits) or carry [Trait("Category", "Slow")].
+            if (overBudget.Count > 0)
+            {
+                task["over_budget"] = (task["over_budget"]?.GetValue<int>() ?? 0) + 1;
+                results.Add(("test time budget", false, string.Join("\n", overBudget.Select(t =>
+                    $"error SLOWTEST: {t.Name} took {t.Seconds:0.0} s, over the {BudgetSeconds(config):0.#} s budget. Use fake time (FakeTimeProvider) instead of real waits, or tag it [Trait(\"Category\", \"Slow\")] if it must be slow."))));
+            }
         }
+        AddStepTime(task, "done_when", step);
+        task["has_test"] = true;
     }
-    // Fail fast (v0.1.29): when the task's own tests fail, the rest of the check cannot pass, so it does not run.
+    // Tests edited after red (v0.2.0): allowed, because an honest fix to a test's setup is common, but recorded and
+    // shown to the review of the whole feature, the retro and the merge request.
+    var redFiles = (task["red"]?["test_files"] as JsonArray)?.Select(n => n!.GetValue<string>()).ToList();
+    if (redFiles != null && redFiles.Count > 0 && FilesHash(redFiles) != Str(task["red"]!, "tests_hash"))
+    {
+        task["tests_changed_after_red"] = true;
+        Console.WriteLine($"WARNING: test files changed after red ({string.Join(", ", redFiles)}). Recorded for the review and the merge request. " +
+            "Change a test only when it is wrong, and say why in your report.");
+    }
+
+    // Fail fast (v0.1.29): when the task's own tests fail, nothing else can pass, so nothing else runs.
     var doneWhenFailed = results.Any(r => !r.Ok);
-    var (code, output) = (0, "");
-    // Check only at the end (v0.1.32): with "check_each_task": false, an attempt runs only the task's own done-when
-    // tests (which build the projects they use). The full check runs once at finish, which stops the build on any new
-    // problem, so nothing reaches the merge request unchecked; a break found there is found later and costs more.
-    var deferCheck = config["check_each_task"] is JsonValue each && each.GetValueKind() == JsonValueKind.False;
     if (doneWhenFailed)
     {
         task["fail_fast"] = (task["fail_fast"]?.GetValue<int>() ?? 0) + 1;
         newProblemLines = results.Where(r => !r.Ok).SelectMany(r => ProblemLines(r.Output)).OrderBy(x => x).ToList();
-        Console.WriteLine("Fail fast: the done-when test did not pass, so the rest of the check was skipped.");
-        AddTestTime(task, clock);
     }
-    else if (deferCheck)
+    else if (config["feature_tests"] is not JsonValue ft || ft.GetValueKind() != JsonValueKind.False)
     {
-        task["deferred_checks"] = (task["deferred_checks"]?.GetValue<int>() ?? 0) + 1;
-        output = "Skipped: \"check_each_task\" is false in .factory/config.json. The full check runs once at finish.";
-        Console.WriteLine(testCmd != null
-            ? "Done-when tests passed. The rest of the check runs once at finish (\"check_each_task\": false)."
-            : "No done-when test and \"check_each_task\" is false: nothing runs now. The full check runs once at finish.");
-        AddTestTime(task, clock);
-    }
-    else
-    {
-        // Faster checks (v0.1.27): with "check_affected" in config, an attempt runs only the test projects the task's
-        // changes can reach. finish still runs the full check once, and stops the build if it finds anything new.
-        // Fast stage (v0.1.29): with "check_fast", every attempt runs that command instead (tests not tagged Slow), for
-        // the affected test projects or all of them; "check_slow" then runs the Slow tests once the fast stage passes.
-        var checkCmd = Str(config, "check");
-        var affectedCmd = config["check_affected"]?.GetValue<string>();
-        var fastCmd = config["check_fast"]?.GetValue<string>();
-        var slowCmd = config["check_slow"]?.GetValue<string>();
-        List<string>? stageTests = null;
-        if (!string.IsNullOrWhiteSpace(affectedCmd) || !string.IsNullOrWhiteSpace(fastCmd))
+        // The feature's earlier tests (v0.2.0): every attempt also re-runs the test commands of the tasks already
+        // committed in this build, so a task that breaks an earlier one fails its own attempt, not the end of the build.
+        var earlier = state["tasks"]!.AsArray().Select(t => t!)
+            .Where(t => Str(t, "status") == "committed" && t["red"]?["test"] != null)
+            .Select(t => (Id: Str(t, "id"), Cmd: t["red"]!["test"]!.GetValue<string>()))
+            .Where(e => !commands.Contains(e.Cmd))
+            .GroupBy(e => e.Cmd).Select(g => (Ids: string.Join(", ", g.Select(e => e.Id)), Cmd: g.Key)).ToList();
+        if (earlier.Count > 0)
         {
-            var (tests, total, why) = AffectedTests(state);
-            if (tests != null)
+            var step = Stopwatch.StartNew();
+            Console.WriteLine($"Running the tests of the {earlier.Count} earlier task command(s) of this feature.");
+            foreach (var (ids, cmd) in earlier)
             {
-                checkCmd = (fastCmd ?? affectedCmd)!.Replace("{tests}", string.Join(",", tests));
-                stageTests = tests;
-                task["affected_checks"] = (task["affected_checks"]?.GetValue<int>() ?? 0) + 1;
-                Console.WriteLine($"Affected check: {tests.Count} of {total} test projects ({string.Join(", ", tests.Select(Path.GetFileNameWithoutExtension))}). The full check runs at finish.");
+                var (ec, eout) = Shell(cmd);
+                results.Add(($"earlier tests (task {ids})", ec == 0, eout));
             }
-            else if (!string.IsNullOrWhiteSpace(fastCmd))
-            {
-                stageTests = AllTestProjects();
-                checkCmd = fastCmd.Replace("{tests}", string.Join(",", stageTests));
-                Console.WriteLine($"Fast check of all {stageTests.Count} test projects ({why}). Tests tagged Slow run after it passes; the full check runs at finish.");
-            }
-            else Console.WriteLine($"Full check: {why}.");
-            if (!string.IsNullOrWhiteSpace(fastCmd)) task["fast_checks"] = (task["fast_checks"]?.GetValue<int>() ?? 0) + 1;
+            AddStepTime(task, "feature_tests", step);
+            task["feature_test_runs"] = (task["feature_test_runs"]?.GetValue<int>() ?? 0) + 1;
+            newProblemLines = results.Where(r => !r.Ok).SelectMany(r => ProblemLines(r.Output)).OrderBy(x => x).ToList();
         }
+    }
+
+    // Check only at the end (default since v0.2.0): the full check runs once, in final-check, which stops the build on
+    // any new problem, so nothing reaches the merge request unchecked. "check_each_task": true runs it every attempt.
+    var everyAttempt = config["check_each_task"] is JsonValue each && each.GetValueKind() == JsonValueKind.True;
+    if (!results.Any(r => !r.Ok) && everyAttempt)
+    {
         var checkStep = Stopwatch.StartNew();
-        (code, output) = Shell(checkCmd);
+        var (code, output) = Shell(Str(config, "check"));
         AddStepTime(task, "check", checkStep);
-        if (code == 0 && !string.IsNullOrWhiteSpace(fastCmd) && !string.IsNullOrWhiteSpace(slowCmd) && stageTests != null)
+        if (code == 0) results.Add(("check", true, output));
+        else
         {
-            var slowStep = Stopwatch.StartNew();
-            Console.WriteLine("Fast check passed. Running the tests tagged Slow in the same projects.");
-            var (sc, sout) = Shell(slowCmd.Replace("{tests}", string.Join(",", stageTests)));
-            AddStepTime(task, "slow", slowStep);
-            output += "\n===== tests tagged Slow =====\n" + sout;
-            if (sc != 0) code = sc;
+            var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
+            var problems = ProblemLines(output);
+            var newProblems = problems.Except(baseline).OrderBy(x => x).ToList();
+            newProblemLines = newProblems;
+            if (newProblems.Count > 0)
+                output += "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", newProblems);
+            // A check that fails without printing any recognisable problem (for example, it could not start)
+            // must never count as a pass, or a broken check command would let every task through.
+            var unrecognisedFailure = problems.Count == 0;
+            if (unrecognisedFailure)
+                output += $"\n--- The check exited with code {code} but printed no recognisable problem. Treated as a failure. ---";
+            results.Add(("check vs baseline", newProblems.Count == 0 && !unrecognisedFailure, output));
         }
-        AddTestTime(task, clock);
     }
-    if (!doneWhenFailed && code == 0)
-        results.Add(("check", true, output));
-    else if (!doneWhenFailed)
-    {
-        var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
-        var problems = ProblemLines(output);
-        var newProblems = problems.Except(baseline).OrderBy(x => x).ToList();
-        newProblemLines = newProblems;
-        if (newProblems.Count > 0)
-            output += "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", newProblems);
-        // A check that fails without printing any recognisable problem (for example, it could not start)
-        // must never count as a pass, or a broken check command would let every task through.
-        var unrecognisedFailure = problems.Count == 0;
-        if (unrecognisedFailure)
-            output += $"\n--- The check exited with code {code} but printed no recognisable problem. Treated as a failure. ---";
-        results.Add(("check vs baseline", newProblems.Count == 0 && !unrecognisedFailure, output));
-    }
+    else if (!results.Any(r => !r.Ok))
+        Console.WriteLine(commands.Count > 0 ? "Tests passed. The full check runs once all tasks are committed (factory final-check)." :
+            "No test for this task: nothing runs now. The full check runs once all tasks are committed (factory final-check).");
+    AddTestTime(task, clock);
 
     var passed = results.All(r => r.Ok);
     // A test that fails in a file this task did not touch may be flaky (timing, load). Re-run just that test once:
@@ -373,7 +396,7 @@ void Check(string taskId, string? testCmd)
             passed = true;
             RecordFlaky(state, task, flaky);
             results.Add(("flaky re-run", true, "Failed, then passed when re-run alone: " + string.Join(", ", flaky) +
-                "\nThe rest of the check after the tests did not run this time; finish runs the full check."));
+                "\nThe rest of the check after the tests did not run this time; final-check runs the full check."));
         }
     }
     File.WriteAllText(LastCheckPath, string.Join("\n\n", results.Select(r => $"===== {r.Name} =====\n{r.Output}")));
@@ -391,9 +414,9 @@ void Check(string taskId, string? testCmd)
         return;
     }
     task["status"] = "failed";
-    var failed = string.Join(", ", results.Where(r => !r.Ok).Select(r => r.Name));
-    // A failure that is only a compile error, a locked file or formatting says nothing about the task's logic:
-    // it does not use up one of the 3 attempts, but more than MaxMechanical of them stop the build.
+    var failed = string.Join(", ", results.Where(r => !r.Ok).Select(r => r.Name).Distinct());
+    // A failure that is only a compile error, a locked file, formatting or a filter that ran nothing says nothing about
+    // the task's logic: it does not use up one of the 3 attempts, but more than MaxMechanical of them stop the build.
     // Lines already in the baseline are old problems, not this task's: leave them out of the decision.
     var known = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
     var mechanical = MechanicalFailure(string.Join("\n", results.Where(r => !r.Ok)
@@ -408,7 +431,7 @@ void Check(string taskId, string? testCmd)
             ["failed"] = $"{failed} ({mechanical}, not counted)",
             ["problems"] = new JsonArray(newProblemLines.Take(5).Select(l => (JsonNode?)JsonValue.Create(l)).ToArray()),
         });
-        if (count >= MaxMechanical) Stop(state, $"task {taskId} failed {count} times on build, format or a locked file (not counted as attempts). See {LastCheckPath}.");
+        if (count >= MaxMechanical) Stop(state, $"task {taskId} failed {count} times on build, format, a locked file or a filter (not counted as attempts). See {LastCheckPath}.");
         Save(state);
         Console.WriteLine($"FAIL: task {taskId}, {mechanical} only. Not counted as an attempt ({count} of {MaxMechanical} such failures).");
         Console.WriteLine($"Details in {LastCheckPath}. Fix the problem and run the check again.");
@@ -558,32 +581,18 @@ void Finish()
                 "`git commit -m \"docs: CLAUDE.md structure\"`, then run finish again.");
     }
 
-    // Final full check (after the structure check, so a refusal comes before the slow part): new problems and complexity warnings compared to the baseline.
-    var (code, output) = Shell(Str(config, "check"));
-    var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
-    var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
-    // The full check is the gate before the merge request (v0.1.27): attempts may have run only the affected
-    // tests, so anything new here stops the build. A failure in a test file this branch never touched gets one
-    // re-run alone first; if it passes, the whole check runs once more, because its later steps did not run.
-    if (status == "tasks-done" && newProblems > 0)
+    // The full check (after the structure check, so a refusal comes before the slow part). /build normally ran it
+    // already with final-check, alongside the review; it is reused when nothing but docs changed since then.
+    // A stopped build skips it (v0.1.33): nothing goes to a merge request. new_problems and complexity stay empty.
+    var stoppedBuild = status == "stopped";
+    int? newProblems = null, complexity = null;
+    if (stoppedBuild) Console.WriteLine("Stopped build: the full check is skipped (no merge request follows). Recording the stop.");
+    else
     {
-        var branchFiles = Git("diff", "--name-only", $"{baseRef}...HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
-            .Select(f => f.Trim()).ToHashSet();
-        var flaky = config["flaky_rerun"]?.GetValue<bool>() != false ? FlakyRerun(output, branchFiles) : null;
-        if (flaky != null)
-        {
-            RecordFlaky(state, null, flaky);
-            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the full check, then passed alone. Running the full check once more.");
-            (code, output) = Shell(Str(config, "check"));
-            newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
-        }
-        if (newProblems > 0)
-        {
-            File.WriteAllText(LastCheckPath, "===== full check at finish =====\n" + output);
-            Stop(state, $"the full check before the merge request found {newProblems} new problem(s) that the task checks did not. See {LastCheckPath}.");
-        }
+        if (!FinalCheckFresh(state)) FinalCheck(state, config);
+        newProblems = 0;
+        complexity = state["final_check"]?["complexity"]?.GetValue<int>();
     }
-    var complexity = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count;
 
     var planCommits = Git("log", "--format=%cI", "--", plan).Split('\n', StringSplitOptions.RemoveEmptyEntries);
     var specStart = planCommits.Length > 0 ? DateTimeOffset.Parse(planCommits[^1]) : DateTimeOffset.Parse(Str(state, "started"));
@@ -620,16 +629,19 @@ void Finish()
         ["test_first_rate"] = Ratio(committed.Count(t => t["red"]?["test"] != null), committed.Count),
         ["review_findings"] = tasks.Sum(t => t["review_findings"]?.GetValue<int>() ?? 0),
         ["mechanical_failures"] = tasks.Sum(t => t["mechanical_failures"]?.GetValue<int>() ?? 0),
-        // Faster checks (v0.1.27): attempts that ran only the affected tests, and tests that failed then passed alone.
-        ["affected_checks"] = tasks.Sum(t => t["affected_checks"]?.GetValue<int>() ?? 0),
+        // Tests that failed, then passed when re-run alone (v0.1.27).
         ["flaky_passes"] = (state["flaky"] as JsonArray)?.Count ?? 0,
-        // Fast stage (v0.1.29): minutes per task in each part of the check, done-when tests over the time budget,
-        // attempts that stopped at a failing done-when test, and attempts that ran the fast stage.
+        // Minutes per task in each part of the check, done-when tests over the time budget (v0.1.29), and attempts
+        // that stopped at a failing done-when test.
         ["check_minutes_by_step"] = StepMinutes(tried),
         ["over_budget"] = tasks.Sum(t => t["over_budget"]?.GetValue<int>() ?? 0),
         ["fail_fast"] = tasks.Sum(t => t["fail_fast"]?.GetValue<int>() ?? 0),
-        ["fast_checks"] = tasks.Sum(t => t["fast_checks"]?.GetValue<int>() ?? 0),
-        ["deferred_checks"] = tasks.Sum(t => t["deferred_checks"]?.GetValue<int>() ?? 0),
+        // v0.2.0: attempts that re-ran the earlier tasks' tests, tasks whose tests changed after red, repair tries
+        // after the full check, and minutes in the full check.
+        ["feature_test_runs"] = tasks.Sum(t => t["feature_test_runs"]?.GetValue<int>() ?? 0),
+        ["tests_changed_after_red"] = tasks.Count(t => t["tests_changed_after_red"]?.GetValue<bool>() == true),
+        ["final_repairs"] = state["final_repairs"]?.GetValue<int>() ?? 0,
+        ["final_check_minutes"] = state["final_check_minutes"] is JsonNode fcm ? JsonValue.Create(Num(fcm)) : null,
         ["slow_tags_added"] = SlowTagsAdded(baseRef),
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
@@ -678,7 +690,12 @@ void Finish()
     if (unapproved.Count > 0) body.AppendLine().AppendLine($"**Dependencies not in the plan:** {string.Join(", ", unapproved)}");
     if (docsWarning != null) body.AppendLine().AppendLine($"**Docs:** {docsWarning}");
     if (Num(metrics["slow_tags_added"]) > 0)
-        body.AppendLine().AppendLine($"**Tests tagged Slow added:** {metrics["slow_tags_added"]}. They run once per task and at finish, not on every attempt.");
+        body.AppendLine().AppendLine($"**Tests tagged Slow added:** {metrics["slow_tags_added"]}.");
+    var editedTests = tasks.Where(t => t["tests_changed_after_red"]?.GetValue<bool>() == true).Select(t => Str(t, "id")).ToList();
+    if (editedTests.Count > 0)
+        body.AppendLine().AppendLine($"**Tests changed after red:** task {string.Join(", ", editedTests)}. Check that each change fixed the test, not weakened it.");
+    if (Num(metrics["final_repairs"]) > 0)
+        body.AppendLine().AppendLine("**Repair:** the full check found new problems once; a repair commit fixed them.");
     body.AppendLine().AppendLine("### Code Evaluation").AppendLine().AppendLine("<filled in by /build>");
     File.WriteAllText(PrBodyPath, body.ToString());
 
@@ -695,6 +712,82 @@ void Finish()
     Console.WriteLine(metrics.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
     Console.WriteLine($"Metrics appended to {MetricsPath} and committed. PR body written to {PrBodyPath}.");
     Console.WriteLine($"Retro written to {retroPath}. Run /retro when you review the merge request; the next build waits for its decision.");
+}
+
+// The full check once all tasks are committed (v0.2.0). /build runs it at the same time as the review of the whole
+// feature. New problems get ONE repair try: a fresh implementer fixes what .factory/last-check.txt shows, final-check
+// runs again and commits the repair when it passes. A second failure stops the build.
+void FinalCheckCommand()
+{
+    var state = LoadJson(StatePath, "No build in progress.");
+    if (Str(state, "status") != "tasks-done") Die($"feature is {Str(state, "status")}; final-check runs after all tasks are committed.");
+    FinalCheck(state, LoadJson(ConfigPath, "Run /onboard first."));
+}
+
+void FinalCheck(JsonNode state, JsonNode config)
+{
+    var repairing = ChangedFiles(state).Count > 0;
+    if (repairing) FormatChangedFiles(config, state);
+    var clock = Stopwatch.StartNew();
+    var (code, output) = Shell(Str(config, "check"));
+    var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
+    var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
+    // A failure in a test file this branch never touched gets one re-run alone first; if it passes, the whole check
+    // runs once more, because its later steps did not run.
+    if (newProblems > 0 && config["flaky_rerun"]?.GetValue<bool>() != false)
+    {
+        var branchFiles = Git("diff", "--name-only", $"{BaseOf(config, state)}...HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(f => f.Trim()).Concat(ChangedFiles(state)).ToHashSet();
+        var flaky = FlakyRerun(output, branchFiles);
+        if (flaky != null)
+        {
+            RecordFlaky(state, null, flaky);
+            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the full check, then passed alone. Running the full check once more.");
+            (code, output) = Shell(Str(config, "check"));
+            newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
+        }
+    }
+    state["final_check_minutes"] = Math.Round(Num(state["final_check_minutes"]) + clock.Elapsed.TotalMinutes, 1);
+    if (newProblems > 0)
+    {
+        var lines = ProblemLines(output).Except(baseline).OrderBy(x => x);
+        File.WriteAllText(LastCheckPath, "===== full check =====\n" + output + "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", lines));
+        var repairs = state["final_repairs"]?.GetValue<int>() ?? 0;
+        if (repairs < MaxFinalRepairs)
+        {
+            state["final_repairs"] = repairs + 1;
+            state["final_check"] = null;
+            Save(state);
+            Console.WriteLine($"FAIL: the full check found {newProblems} new problem(s). One repair try: give {LastCheckPath} to a new implementer, then run factory final-check again.");
+            Environment.Exit(1);
+        }
+        Stop(state, $"the full check found {newProblems} new problem(s) after the repair try. See {LastCheckPath}.");
+    }
+    if (repairing)
+    {
+        Git("add", "-A");
+        var keepOut = (state["left_out"]?.AsArray() ?? new JsonArray()).Select(n => n!.GetValue<string>()).Where(File.Exists).ToList();
+        if (keepOut.Count > 0) Git(new[] { "reset", "-q", "--" }.Concat(keepOut).ToArray());
+        var (rc, rout) = Run("git", new[] { "commit", "-m", "repair: fix what the full check found" }, new() { ["FACTORY_COMMIT"] = "1" });
+        if (rc != 0) Die($"git commit of the repair failed (pre-commit hook or secrets scan):\n{rout}");
+    }
+    state["final_check"] = new JsonObject
+    {
+        ["at"] = Now(),
+        ["head"] = Git("rev-parse", "HEAD"),
+        ["complexity"] = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count,
+    };
+    Save(state);
+    Console.WriteLine($"PASS: the full check found no new problems{(repairing ? "; the repair is committed" : "")}. Next: factory finish.");
+}
+
+// A passing final-check still counts when the folder is clean and only docs (.md) were committed since.
+bool FinalCheckFresh(JsonNode state)
+{
+    var head = state["final_check"]?["head"]?.GetValue<string>();
+    if (head == null || ChangedFiles(state).Count > 0) return false;
+    return Git("diff", "--name-only", $"{head}..HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        .All(f => f.Trim().EndsWith(".md", StringComparison.OrdinalIgnoreCase));
 }
 
 // Opens a GitHub pull request or GitLab merge request from the feature branch into the base branch.
@@ -1093,6 +1186,10 @@ void Decide(string? bucket, string? change, string? metric, string? place, strin
     }
     else
     {
+        if (bucket == "rule-gap") bucket = "context-gap"; // the name before v0.2.0
+        if (bucket == "harness-gap" || place == "plugin")
+            Die("the retro changes only this repo's context (the plan, CLAUDE.md, .claude/rules/, folder CLAUDE.md files), never the plugin. " +
+                "Pick the context change that would have helped most, or: factory decide --none \"<reason>\".");
         if (bucket == null || !Buckets.Contains(bucket)) Die($"decide needs --bucket {string.Join(" | ", Buckets)} (or --none \"<reason>\").");
         if (string.IsNullOrWhiteSpace(change)) Die("decide needs --change \"<the one change>\".");
         var row = File.Exists(LoopMetricsPath)
@@ -1101,11 +1198,11 @@ void Decide(string? bucket, string? change, string? metric, string? place, strin
         var numeric = row?.AsObject().Where(kv => kv.Value is JsonValue v && v.GetValueKind() == JsonValueKind.Number).Select(kv => kv.Key).ToList() ?? new List<string>();
         if (metric == null || !numeric.Contains(metric))
             Die($"decide needs --metric, the number this change should move. One of: {string.Join(", ", numeric)}");
-        line = $"{bucket}: {change} (moves {metric}, lives in {place ?? "plugin"})";
+        line = $"{bucket}: {change} (moves {metric}, lives in {place ?? "repo"})";
         entry["bucket"] = bucket;
         entry["change"] = change;
         entry["metric"] = metric;
-        entry["where"] = place ?? "plugin";
+        entry["where"] = place ?? "repo";
         entry["before"] = Num(row![metric]!);
     }
     var text = File.ReadAllText(path);
@@ -1255,7 +1352,7 @@ void AddTestTime(JsonNode task, Stopwatch clock)
     task["last_seen"] = Now();
 }
 
-// Seconds spent in each part of the check (v0.1.29): the done-when test, the check itself, the tests tagged Slow.
+// Seconds spent in each part of an attempt: the done-when test, the earlier tasks' tests, the full check (if on).
 // finish averages them per task, so a slow build shows which part grew.
 void AddStepTime(JsonNode task, string step, Stopwatch clock)
 {
@@ -1264,12 +1361,12 @@ void AddStepTime(JsonNode task, string step, Stopwatch clock)
     task["step_seconds"] = steps;
 }
 
-// Average minutes per tried task in each check step ("done_when", "check", "slow"); empty before v0.1.29.
+// Average minutes per tried task in each check step ("done_when", "feature_tests", "check"); empty before v0.1.29.
 JsonObject StepMinutes(List<JsonNode> tried)
 {
     var result = new JsonObject();
     if (tried.Count == 0) return result;
-    foreach (var step in new[] { "done_when", "check", "slow" })
+    foreach (var step in new[] { "done_when", "feature_tests", "check" })
         if (tried.Any(t => t["step_seconds"]?[step] != null))
             result[step] = Math.Round(tried.Sum(t => Num(t["step_seconds"]?[step])) / tried.Count / 60, 1);
     return result;
@@ -1283,10 +1380,6 @@ int SlowTagsAdded(string baseRef) =>
 // The per-test time budget from config ("test_budget_seconds", default 2; 0 turns it off).
 double BudgetSeconds(JsonNode config) =>
     config["test_budget_seconds"] is JsonValue v && v.TryGetValue<double>(out var b) ? b : 2;
-
-// Every test project in the repo, for a fast check that reaches all of them.
-List<string> AllTestProjects() =>
-    Projects().Where(p => p.Value.IsTest).Select(p => p.Key).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
 
 // Runs the done-when test command. When it is a plain "dotnet test" (VSTest) with no logger of its own, it also
 // writes a trx file to a temp folder, and the passing tests slower than the budget are returned, except those
@@ -1522,6 +1615,16 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
         md.AppendLine($"- Flaky test ({(f!["task"] == null ? "full check at finish" : $"task {Str(f, "task")}")}): {Str(f, "test")} failed, then passed when re-run alone. Fix it (fake time, no shared state) before it hides a real bug.");
         evidence++;
     }
+    foreach (var t in tasks.Where(t => t["tests_changed_after_red"]?.GetValue<bool>() == true))
+    {
+        md.AppendLine($"- Task {Str(t, "id")}: its test files changed after red. Was the test wrong (a spec-gap), or was it bent to the code?");
+        evidence++;
+    }
+    if (state["final_repairs"]?.GetValue<int>() > 0)
+    {
+        md.AppendLine("- The full check at the end found new problems; a repair try fixed them. Which task should have caught it?");
+        evidence++;
+    }
     if (unapproved.Count > 0) { md.AppendLine($"- Dependencies not in the plan: {string.Join(", ", unapproved)}"); evidence++; }
     if (docsWarning != null) { md.AppendLine($"- {docsWarning}"); evidence++; }
     if (evidence == 0) md.AppendLine("- Nothing failed.");
@@ -1532,7 +1635,7 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
         foreach (var n in notes) md.AppendLine("- " + n.Replace("\r", "").Replace("\n", "\n  "));
     }
     md.AppendLine().AppendLine("## Buckets").AppendLine();
-    md.AppendLine("<one line per problem: spec-gap | harness-gap | rule-gap | model-slip, and why (filled in with /retro)>");
+    md.AppendLine("<one line per problem: spec-gap | context-gap | model-slip, and why (filled in with /retro)>");
     md.AppendLine().AppendLine("## Decision:");
     var path = Path.Combine(RetroDir, feature + ".md");
     File.WriteAllText(path, md.ToString());
@@ -1545,8 +1648,11 @@ List<string> PlanProblems(string text)
     var problems = new List<string>();
     var lines = text.Replace("\r\n", "\n").Split('\n');
 
-    // 1. Every task names its tricky inputs as scenarios, or says why it has none.
+    // 1. Since v0.2.0 the gap checklist is answered once for the whole feature ("## Gap checklist", each case that
+    // applies names the task that tests it). Plans written before keep one checklist and Tricky scenario per task.
     var taskHeads = Regex.Matches(text, @"^###\s*Task\s+(\d+)\s*:.*$", RegexOptions.Multiline).ToList();
+    var featureGaps = Regex.Match(text, @"^##\s*Gap checklist\s*$(.*?)(?=^## |\z)", RegexOptions.Multiline | RegexOptions.Singleline);
+    var sections = new Dictionary<string, string>();
     for (var i = 0; i < taskHeads.Count; i++)
     {
         var start = taskHeads[i].Index;
@@ -1555,17 +1661,15 @@ List<string> PlanProblems(string text)
         var nextSection = Regex.Match(text[bodyStart..], @"^## ", RegexOptions.Multiline);
         var end = nextSection.Success ? Math.Min(nextTask, bodyStart + nextSection.Index) : nextTask;
         var section = text[start..end];
+        sections[taskHeads[i].Groups[1].Value] = section;
+        if (featureGaps.Success) { problems.AddRange(InputTableProblems(taskHeads[i].Groups[1].Value, section)); continue; }
         if (!Regex.IsMatch(section, @"Scenario:\s*Tricky\b", RegexOptions.IgnoreCase)
             && !Regex.IsMatch(section, @"Tricky inputs:\s*none\s*\(.+\)", RegexOptions.IgnoreCase))
             problems.Add($"Task {taskHeads[i].Groups[1].Value} has no \"Scenario: Tricky ...\" and no \"Tricky inputs: none (reason)\" line.");
         problems.AddRange(GapChecklistProblems(taskHeads[i].Groups[1].Value, section));
-        // A task that parses, masks or checks text gets an exact input -> output table: a few loose scenarios let
-        // reviewers find the next leak one attempt at a time (retro 002, log masking).
-        if (Regex.IsMatch(section, TextTaskWords, RegexOptions.IgnoreCase)
-            && InputTableRows(section) < MinInputRows
-            && !Regex.IsMatch(section, @"Input table:\s*none\s*\(.+\)", RegexOptions.IgnoreCase))
-            problems.Add($"Task {taskHeads[i].Groups[1].Value} parses or transforms text but has no input -> output table with at least {MinInputRows} rows (| Input | Output |), and no \"Input table: none (reason)\" line.");
+        problems.AddRange(InputTableProblems(taskHeads[i].Groups[1].Value, section));
     }
+    if (featureGaps.Success) problems.AddRange(FeatureGapProblems(featureGaps.Groups[1].Value, sections));
 
     // 1a. Nothing is left open: /spec marks an unanswered question NEEDS DECISION, and the build never guesses it.
     var open = Regex.Matches(text, @"NEEDS DECISION").Count;
@@ -1607,6 +1711,57 @@ List<string> PlanProblems(string text)
     }
     foreach (var p in missing)
         problems.Add($"The plan mentions {p}, which does not exist. Create it, add it to a task's Files line, or mark the line (new).");
+    return problems;
+}
+
+// A task that parses, masks or checks text gets an exact input -> output table: a few loose scenarios let
+// reviewers find the next leak one attempt at a time (retro 002, log masking).
+List<string> InputTableProblems(string id, string section) =>
+    Regex.IsMatch(section, TextTaskWords, RegexOptions.IgnoreCase)
+    && InputTableRows(section) < MinInputRows
+    && !Regex.IsMatch(section, @"Input table:\s*none\s*\(.+\)", RegexOptions.IgnoreCase)
+        ? new List<string> { $"Task {id} parses or transforms text but has no input -> output table with at least {MinInputRows} rows (| Input | Output |), and no \"Input table: none (reason)\" line." }
+        : new List<string>();
+
+// The feature's one gap checklist (v0.2.0): | Case | What happens | Task |. Every case is answered or "n/a (reason)";
+// each case that applies names the task whose Tricky scenario tests it, and that task has one Tricky scenario per case.
+List<string> FeatureGapProblems(string table, Dictionary<string, string> sections)
+{
+    var problems = new List<string>();
+    var rows = table.Replace("\r\n", "\n").Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith('|'))
+        .Select(l => l.Trim('|').Split('|').Select(c => c.Trim()).ToArray()).Where(c => c.Length >= 2).ToList();
+    var perTask = new Dictionary<string, int>();
+    foreach (var gap in GapCases)
+    {
+        var row = rows.FirstOrDefault(c => c[0].StartsWith(gap, StringComparison.OrdinalIgnoreCase));
+        if (row == null) { problems.Add($"Gap checklist has no row for \"{gap}\"."); continue; }
+        var answer = row[1];
+        if (answer == "" || Regex.IsMatch(answer, @"^<.*>$") || answer.Contains("NEEDS DECISION"))
+            problems.Add($"Gap checklist: \"{gap}\" has no answer. Say what happens, or \"n/a (reason)\".");
+        else if (Regex.IsMatch(answer, @"^n/?a\b", RegexOptions.IgnoreCase))
+        {
+            if (!Regex.IsMatch(answer, @"\(.+\)")) problems.Add($"Gap checklist: \"{gap}\" is n/a without a reason. Write \"n/a (reason)\".");
+        }
+        else
+        {
+            var ids = row.Length >= 3 ? Regex.Matches(row[2], @"\d+").Select(m => m.Value).ToList() : new List<string>();
+            if (ids.Count == 0) { problems.Add($"Gap checklist: \"{gap}\" applies but names no task (the Task column, for example \"Task 2\")."); continue; }
+            foreach (var id in ids)
+            {
+                if (!sections.ContainsKey(id)) problems.Add($"Gap checklist: \"{gap}\" names Task {id}, which the plan does not have.");
+                else perTask[id] = perTask.GetValueOrDefault(id) + 1;
+            }
+            if (gap == "Typed input" && ids.All(id => sections.ContainsKey(id) && InputTableRows(sections[id]) < MinInputRows
+                && !Regex.IsMatch(sections[id], @"Input table:\s*none\s*\(.+\)", RegexOptions.IgnoreCase)))
+                problems.Add($"Gap checklist: \"Typed input\" applies, but Task {string.Join(", ", ids)} has no input -> output table with at least {MinInputRows} rows (| Input | Output |).");
+        }
+    }
+    foreach (var (id, count) in perTask)
+    {
+        var tricky = Regex.Matches(sections[id], @"Scenario:\s*Tricky\b", RegexOptions.IgnoreCase).Count;
+        if (count > tricky)
+            problems.Add($"Task {id}: the gap checklist gives it {count} case(s) but it has only {tricky} \"Scenario: Tricky\" line(s). Give each case its own Tricky scenario, so it gets a test.");
+    }
     return problems;
 }
 
@@ -1675,7 +1830,7 @@ string? Option(string name)
 
 void Usage()
 {
-    Console.Error.WriteLine("usage: factory start <plan> | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html]");
+    Console.Error.WriteLine("usage: factory start <plan> | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | final-check | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html]");
     Environment.Exit(1);
 }
 
@@ -1862,36 +2017,6 @@ string? OwnerProject(string file, Dictionary<string, (string Dir, HashSet<string
     projects.Where(p => p.Value.Dir == "" || file.StartsWith(p.Value.Dir + "/", StringComparison.OrdinalIgnoreCase))
         .OrderByDescending(p => p.Value.Dir.Length).Select(p => p.Key).FirstOrDefault();
 
-// The test projects this task's changes can reach: the projects that own a changed file, plus every project that
-// references them, directly or not. Null (with the reason) means run the full check: a repo-wide file changed
-// (Directory.Build.props, global.json, a solution, a script), no test project is reached, or every one is.
-(List<string>? Tests, int Total, string Why) AffectedTests(JsonNode state)
-{
-    var projects = Projects();
-    var allTests = projects.Where(p => p.Value.IsTest).Select(p => p.Key).ToList();
-    if (allTests.Count == 0) return (null, 0, "no .NET test projects found");
-    var changed = ChangedFiles(state).Where(f => !f.EndsWith(".md", StringComparison.OrdinalIgnoreCase)).ToList();
-    if (changed.Count == 0) return (null, allTests.Count, "no code files changed");
-    var reached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    foreach (var f in changed)
-    {
-        var owner = OwnerProject(f, projects);
-        if (owner == null || projects[owner].Dir == "") return (null, allTests.Count, $"{f} is used by the whole repo");
-        reached.Add(owner);
-    }
-    // Walk the references backwards until nothing new is reached.
-    for (var grew = true; grew;)
-    {
-        grew = false;
-        foreach (var (proj, info) in projects)
-            if (!reached.Contains(proj) && info.Refs.Overlaps(reached)) { reached.Add(proj); grew = true; }
-    }
-    var tests = allTests.Where(reached.Contains).OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToList();
-    if (tests.Count == 0) return (null, allTests.Count, "no test project covers the changed files");
-    if (tests.Count == allTests.Count) return (null, allTests.Count, "every test project is affected");
-    return (tests, allTests.Count, "");
-}
-
 // Re-runs each failed .NET test once, alone, when the failure is in a test file outside `changed`. Returns the
 // tests when all of them pass this time (flaky), otherwise null: a real failure, or more than MaxFlakyTests failed,
 // or a failed test could not be matched to one file and project.
@@ -1939,11 +2064,48 @@ void RecordFlaky(JsonNode state, JsonNode? task, List<string> tests)
     Save(state);
 }
 
+// How many tests a test run reported, or null when its output shows no count (not a test run, or a build error).
+// dotnet test (VSTest) prints "Total: N" per project, or "No test matches the given testcase filter" and exits 0;
+// Microsoft.Testing.Platform prints "total: N"; older runners print "Total tests: N".
+int? TestsRun(string output)
+{
+    if (Regex.IsMatch(output, @"No test matches the given testcase filter|No test is available in|Zero tests ran", RegexOptions.IgnoreCase)
+        && !Regex.IsMatch(output, @"\btotal(?: tests)?:\s*[1-9]", RegexOptions.IgnoreCase))
+        return 0;
+    var counts = Regex.Matches(output, @"\btotal(?: tests)?:\s*(\d+)", RegexOptions.IgnoreCase).Select(m => int.Parse(m.Groups[1].Value)).ToList();
+    return counts.Count == 0 ? null : counts.Sum();
+}
+
+// The test files changed in the folder right now (new or edited, not committed): files in a test project, or named
+// like a test file. Red records them, so check can tell when they changed afterwards.
+List<string> TestFilesNow(JsonNode state)
+{
+    var testDirs = Projects().Where(p => p.Value.IsTest && p.Value.Dir != "").Select(p => p.Value.Dir + "/").ToList();
+    return ChangedFiles(state)
+        .Where(f => testDirs.Any(d => f.StartsWith(d, StringComparison.OrdinalIgnoreCase))
+            || Regex.IsMatch(f, @"(^|/)tests?/|Tests?\.cs$|\.(test|spec)\.\w+$", RegexOptions.IgnoreCase))
+        .OrderBy(f => f, StringComparer.Ordinal).ToList();
+}
+
+// One hash over the names and contents of these files (a deleted file counts as its name only).
+string FilesHash(IEnumerable<string> files)
+{
+    using var ms = new MemoryStream();
+    foreach (var f in files)
+    {
+        var name = Encoding.UTF8.GetBytes(f + "\n");
+        ms.Write(name, 0, name.Length);
+        if (File.Exists(f)) { var b = File.ReadAllBytes(f); ms.Write(b, 0, b.Length); }
+    }
+    return Hash(ms.ToArray());
+}
+
 // Names the kind of failure when it is only mechanical (no test failed), otherwise null.
 string? MechanicalFailure(string output)
 {
     if (Regex.IsMatch(output, @"Failed!\s+-\s+Failed:|\[FAIL\]|^\s*Failed\s+\S+\s+\[", RegexOptions.Multiline)) return null;
     if (Regex.IsMatch(output, @"\berror SLOWTEST\b")) return "slow test";
+    if (Regex.IsMatch(output, @"\berror NOTESTS\b")) return "no tests ran";
     if (Regex.IsMatch(output, @"being used by another process|\bMSB302[1-7]\b", RegexOptions.IgnoreCase)) return "locked file";
     if (Regex.IsMatch(output, @"\berror (CS|MSB|NETSDK)\d{4}\b")) return "build";
     if (Regex.IsMatch(output, @"\berror (WHITESPACE|ENDOFLINE|FINALNEWLINE|CHARSET|IDE0055)\b")) return "format";

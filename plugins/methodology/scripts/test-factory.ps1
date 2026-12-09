@@ -18,11 +18,14 @@ $onWindows = $env:OS -eq 'Windows_NT'
 if ($onWindows) {
     Set-Content check.cmd "@echo off`r`necho old: error in legacy.cs line 99`r`nif exist BAD echo new: error in app.cs`r`nexit /b 1" -Encoding ascii
     # .\ prefix: machines with NoDefaultCurrentDirectoryInExePath=1 do not run programs from the current folder.
-    Set-Content .factory/config.json '{"check": ".\\check.cmd"}' -Encoding ascii
+    Set-Content .factory/config.json '{"check": ".\\check.cmd", "check_each_task": true}' -Encoding ascii
 } else {
     Set-Content check.sh "echo 'old: error in legacy.cs line 99'`n[ -f BAD ] && echo 'new: error in app.cs'`nexit 1" -Encoding ascii
-    Set-Content .factory/config.json '{"check": "sh check.sh"}' -Encoding ascii
+    Set-Content .factory/config.json '{"check": "sh check.sh", "check_each_task": true}' -Encoding ascii
 }
+# A done-when test that fails until its marker file exists (v0.2.0: check runs the command red recorded).
+function Green($n) { if ($onWindows) { "if exist green-$n (exit /b 0) else (exit /b 1)" } else { "test -f green-$n" } }
+function Pass($n) { New-Item "green-$n" -ItemType File -Force | Out-Null }
 Set-Content .factory/baseline.txt 'old: error in legacy.cs line 12' -Encoding ascii
 Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt" -Encoding ascii
 # A plan that passes the plan checks (ADR-016): glossary, differences section, tricky inputs per task.
@@ -51,7 +54,9 @@ function F {
 }
 function ExpectOutput($name, [string[]]$fargs, $pattern) {
     $out = & dotnet run .factory/factory.cs -- @fargs 2>&1 | Out-String
-    if ($out -match $pattern) { Write-Host "PASS  $name" -ForegroundColor Green }
+    # Windows PowerShell wraps error text at the console width: match the text with line breaks folded too.
+    $flat = $out -replace '\s+', ' '
+    if ($out -match $pattern -or $flat -match $pattern) { Write-Host "PASS  $name" -ForegroundColor Green }
     else { Write-Host "FAIL  $name (output did not match '$pattern'):`n$out" -ForegroundColor Red; $script:bad++ }
 }
 function Expect($name, $actual, $expected) {
@@ -96,7 +101,9 @@ New-Item -ItemType Directory probe | Out-Null
 Set-Content probe/argcheck.cs 'return args.Length == 2 && args[0] == "--filter" && args[1] == "A|B" ? 0 : 1;' -Encoding ascii
 Expect "a | in a dotnet --test filter is not a pipe" (F red 1 --test "dotnet run probe/argcheck.cs -- --filter A|B") 1
 Remove-Item -Recurse -Force probe
-Expect "records a failing test (red)"        (F red 1 --test "exit 1") 0
+Expect "records a failing test (red)"        (F red 1 --test (Green 1)) 0
+Expect "check runs red's test: fails before the code" (F check 1) 1
+Pass 1
 Set-Content a.txt 'x'
 Expect "ignores errors already in baseline"  (F check 1) 0
 Set-Content b.txt 'y'
@@ -130,8 +137,10 @@ git switch -q main
 git branch -q -D feat/001-cart
 Remove-Item .factory/state.json
 F start specs/001-cart.md | Out-Null
-Set-Content .factory/config.json '{"check": "no-such-check-command"}' -Encoding ascii
-F red 1 --test "exit 1" | Out-Null
+Set-Content .factory/config.json '{"check": "no-such-check-command", "check_each_task": true}' -Encoding ascii
+Remove-Item green-* -ErrorAction SilentlyContinue
+F red 1 --test (Green 1) | Out-Null
+Pass 1
 Expect "a check that cannot run fails"       (F check 1) 1
 
 # Before each check the changed .cs files get their spacing and line endings fixed, so a CRLF file cannot fail it.
@@ -141,10 +150,10 @@ Set-Content .editorconfig "root = true`n[*.cs]`nend_of_line = lf" -Encoding asci
 Set-Content msg.txt 'Foo.cs(1,1): error ENDOFLINE: Fix end of line marker' -Encoding ascii
 if ($onWindows) {
     Set-Content mech.cmd "@echo off`r`ntype msg.txt`r`nexit /b 1" -Encoding ascii
-    Set-Content .factory/config.json '{"check": ".\\mech.cmd"}' -Encoding ascii
+    Set-Content .factory/config.json '{"check": ".\\mech.cmd", "check_each_task": true}' -Encoding ascii
 } else {
     Set-Content mech.sh "cat msg.txt`nexit 1" -Encoding ascii
-    Set-Content .factory/config.json '{"check": "sh mech.sh"}' -Encoding ascii
+    Set-Content .factory/config.json '{"check": "sh mech.sh", "check_each_task": true}' -Encoding ascii
 }
 ExpectOutput "a format failure is not an attempt" @('check', '1') 'format only\. Not counted as an attempt \(1 of 5'
 Expect "changed .cs files get LF line endings" ([IO.File]::ReadAllText((Join-Path $PWD 'Foo.cs')).Contains("`r")) $false
@@ -163,12 +172,15 @@ git switch -q main
 git branch -q -D feat/001-cart
 Remove-Item .factory/state.json
 F start specs/001-cart.md | Out-Null
-F red 1 --test "exit 1" | Out-Null
+# Untracked markers survive branch switches: clear them, or red would see the test already passing.
+Remove-Item green-* -ErrorAction SilentlyContinue
+F red 1 --test (Green 1) | Out-Null
+Pass 1
 
 if ($onWindows) {
     # Prints only a baseline error, so this passes only if the script really ran (a script that cannot start now fails).
     Set-Content check.ps1 "Write-Output 'old: error in legacy.cs line 99'`r`nexit 1" -Encoding ascii
-    Set-Content .factory/config.json '{"check": "./check.ps1", "reviewer": "test-reviewer"}' -Encoding ascii
+    Set-Content .factory/config.json '{"check": "./check.ps1", "reviewer": "test-reviewer", "check_each_task": true}' -Encoding ascii
     Expect "a .ps1 check runs"                   (F check 1) 0
     Expect "refuses commit before review"        (F commit 1) 1
     Expect "failed review fails the task"        (F review 1 --fail "event raised under lock") 1
@@ -229,7 +241,9 @@ if ($onWindows) {
     Set-Content Leftover.cs 'class Leftover {}' -Encoding ascii
     F stop "test stop" | Out-Null
     ExpectOutput "a note before finish waits for this build" @('note', 'noted before finish') 'Noted for the 004-next retro'
-    F finish | Out-Null
+    $stoppedFinish = & dotnet run .factory/factory.cs -- finish 2>&1 | Out-String
+    Expect "finish skips the full check on a stopped build" ($stoppedFinish -match 'full check is skipped') $true
+    Expect "a stopped build records no new_problems" ((Get-Content .factory/metrics.jsonl -Tail 1) -match '"new_problems":null') $true
     Expect "finish stashes the unfinished work"   ([bool]((git stash list) -match '004-next task')) $true
     Expect "the changed file is back to committed" ((git status --porcelain -- notes.md) -eq $null) $true
     Expect "the new file went into the stash"     (Test-Path Leftover.cs) $false
@@ -276,42 +290,118 @@ ExpectOutput "rejecting one makes room"           @('proposal', '2', '--reject',
 
 Pop-Location
 
-# Faster checks (v0.1.27): an attempt runs only the test projects its changes reach, and a test that fails in a file
-# the task did not touch is re-run once alone. A fresh repo with fake projects, plus one real xUnit project.
-$dir2 = Join-Path ([IO.Path]::GetTempPath()) ("factory-fast-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# v0.2.0: red and check need tests that ran, check runs red's command and the earlier tasks' tests, tests changed after
+# red are flagged (not blocked), the full check runs once in final-check with one repair try, and the retro changes
+# only the repo's context. A fresh repo; no real .NET tests needed except for the flaky re-run at the end.
+$dir2 = Join-Path ([IO.Path]::GetTempPath()) ("factory-v2-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory $dir2 | Out-Null
 Push-Location $dir2
 git init -q -b main
 git config user.email test@example.com
 git config user.name test
-New-Item -ItemType Directory .factory, specs, src/Core, src/Ui, tests/Core.Tests, tests/Ui.Tests | Out-Null
+New-Item -ItemType Directory .factory, specs, tests/App.Tests | Out-Null
 Copy-Item $fc .factory/factory.cs
-function Proj($path, $refs) {
-    $items = ($refs | ForEach-Object { "<ProjectReference Include=`"$_`" />" }) -join ''
-    Set-Content $path "<Project><ItemGroup>$items</ItemGroup></Project>" -Encoding ascii
-}
-Proj src/Core/Core.csproj @()
-Proj src/Ui/Ui.csproj @('..\Core\Core.csproj')
-Proj tests/Core.Tests/Core.Tests.csproj @('..\..\src\Core\Core.csproj')
-Proj tests/Ui.Tests/Ui.Tests.csproj @('..\..\src\Ui\Ui.csproj')
 if ($onWindows) {
-    Set-Content full.cmd "@echo off`r`necho FULL CHECK" -Encoding ascii
-    Set-Content aff.cmd "@echo off`r`necho AFFECTED %*" -Encoding ascii
-    Set-Content .factory/config.json '{"check": ".\\full.cmd", "check_affected": ".\\aff.cmd {tests}"}' -Encoding ascii
+    Set-Content full.cmd "@echo off`r`necho run>> .factory\runs.txt`r`nif exist BROKEN (echo error: new problem only the full check sees & exit /b 1)`r`necho FULL CHECK" -Encoding ascii
+    Set-Content .factory/config.json '{"check": ".\\full.cmd", "claude_md_check": false, "format": false}' -Encoding ascii
+    $noMatch = 'echo No test matches the given testcase filter Nope'
 } else {
-    Set-Content full.sh "echo FULL CHECK" -Encoding ascii
-    Set-Content aff.sh 'echo AFFECTED $1' -Encoding ascii
-    Set-Content .factory/config.json '{"check": "sh full.sh", "check_affected": "sh aff.sh {tests}"}' -Encoding ascii
+    Set-Content full.sh "echo run >> .factory/runs.txt`nif [ -f BROKEN ]; then echo 'error: new problem only the full check sees'; exit 1; fi`necho FULL CHECK" -Encoding ascii
+    Set-Content .factory/config.json '{"check": "sh full.sh", "claude_md_check": false, "format": false}' -Encoding ascii
+    $noMatch = "echo 'No test matches the given testcase filter Nope'"
 }
-Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`nbin/`nobj/" -Encoding ascii
-$good2 = "Status: Approved 2026-10-23`n## Glossary`n| Term | Meaning |`n|---|---|`n| Ui | the window |`n## Differences from existing behaviour`nnone`n## Tasks"
+Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`n.factory/runs.txt`nbin/`nobj/" -Encoding ascii
+$good2 = "Status: Approved 2026-10-23`n## Glossary`n| Term | Meaning |`n|---|---|`n| App | the app |`n## Differences from existing behaviour`nnone`n## Tasks"
 $t = "Tricky inputs: none (test)`nGap checklist: none (test)"
-Set-Content specs/001-fast.md "# Plan: fast`n$good2`n### Task 1: change`n$t`n### Task 2: flaky`n$t`n### Task 3: broken`n$t" -Encoding ascii
+Set-Content specs/001-v2.md "# Plan: v2`n$good2`n### Task 1: one`n$t`n### Task 2: two`n$t`n### Task 3: docs`n$t" -Encoding ascii
+Set-Content specs/002-again.md "# Plan: again`n$good2`n### Task 1: only`n$t" -Encoding ascii
+# The gap checklist once per feature (v0.2.0): | Case | What happens | Task |, each case that applies owned by a task.
+$fg = "## Gap checklist`n| Case | What happens | Task |`n|---|---|---|`n| Interrupted | the dialog closes: nothing saved | Task 1 |`n| Two at once | n/a (one user) | |`n| Slow or down | shows Offline | |`n| Old data | n/a (nothing stored) | |`n| Session ends | n/a (no session) | |`n| Who else uses it | n/a (new file) | |`n| Typed input | n/a (no text) | |"
+Set-Content specs/003-feature-gaps.md "# Plan: fg`n$good2`n### Task 1: save`nScenario: Tricky: closed mid-save`n### Task 2: show`nScenario: plain`n$fg`n## End-to-end check`nnone (test)" -Encoding ascii
+$fgOk = $fg.Replace('| shows Offline | |', '| shows Offline | Task 2 |')
+Set-Content specs/004-feature-gaps-ok.md "# Plan: fg ok`n$good2`n### Task 1: save`nScenario: Tricky: closed mid-save`n### Task 2: show`nScenario: Tricky: server down`n$fgOk`n## End-to-end check`nnone (test)" -Encoding ascii
+git add -A; git commit -qm init
 
-# A real xUnit test that fails once (while the marker file exists), for the flaky re-run.
-$flakyProj = Test-Path env:FACTORY_TEST_SKIP_DOTNET_TESTS
-if (-not $flakyProj) {
-    New-Item -ItemType Directory tests/Flaky.Tests | Out-Null
+Expect "a feature gap checklist case with no task is refused" (F start specs/003-feature-gaps.md) 1
+ExpectOutput "names the case without a task" @('start', 'specs/003-feature-gaps.md') 'Slow or down" applies but names no task'
+$fgOut = & dotnet run .factory/factory.cs -- start specs/003-feature-gaps.md 2>&1 | Out-String
+Expect "a feature checklist needs no per-task checklist" ($fgOut -match 'has no gap checklist') $false
+Expect "a complete feature gap checklist starts" (F start specs/004-feature-gaps-ok.md) 0
+F stop "test" | Out-Null; F finish | Out-Null; F decide --none "test" | Out-Null
+git switch -q main
+
+Expect "start the v2 build" (F start specs/001-v2.md) 0
+Expect "red refuses a command that ran no tests" (F red 1 --test $noMatch) 1
+ExpectOutput "red says no tests ran" @('red', '1', '--test', $noMatch) 'ran no tests'
+Set-Content tests/App.Tests/OneTests.cs 'test one' -Encoding ascii
+Expect "red records the failing test and its files" (F red 1 --test (Green 1)) 0
+Expect "check without --test runs red's command" (F check 1) 1
+Pass 1
+ExpectOutput "a --test that ran no tests is not a pass, and not an attempt" @('check', '1', '--test', $noMatch) 'no tests ran only\. Not counted'
+ExpectOutput "an attempt runs only tests; the full check waits for final-check" @('check', '1') 'factory final-check'
+Expect "the full check did not run per attempt" (Test-Path .factory/runs.txt) $false
+Expect "task 1 commits" (F commit 1) 0
+
+Set-Content tests/App.Tests/TwoTests.cs 'test two' -Encoding ascii
+F red 2 --test (Green 2) | Out-Null
+Pass 2
+Add-Content tests/App.Tests/TwoTests.cs 'edited after red'
+ExpectOutput "a test file changed after red is flagged, not blocked" @('check', '2') 'test files changed after red'
+Expect "the change is recorded on the task" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].tests_changed_after_red) $true
+Remove-Item green-1
+Expect "an earlier task's failing test fails this attempt" (F check 2) 1
+Expect "the earlier task's tests are named" ((Get-Content .factory/last-check.txt -Raw) -match 'earlier tests \(task 1\)') $true
+git checkout -q -- green-1
+Expect "with task 1 fixed, task 2 passes" (F check 2) 0
+Expect "task 2 commits" (F commit 2) 0
+F red 3 --skip "docs only" | Out-Null
+Set-Content notes.md 'docs' -Encoding ascii
+F check 3 | Out-Null
+ExpectOutput "last task commits" @('commit', '3') 'All tasks done'
+
+New-Item BROKEN -ItemType File | Out-Null
+git add BROKEN; git commit -qm "a break only the full check sees"
+Expect "final-check gives one repair try on new problems" (F final-check) 1
+Expect "the problems are in last-check" ((Get-Content .factory/last-check.txt -Raw) -match 'NEW problems') $true
+git rm -q BROKEN
+ExpectOutput "after the repair final-check passes and commits it" @('final-check') 'the repair is committed'
+Expect "the repair commit is on the branch" ((git log -1 --format=%s) -eq 'repair: fix what the full check found') $true
+$runsBefore = (Get-Content .factory/runs.txt).Count
+Expect "finish after final-check" (F finish) 0
+Expect "finish reuses the passing final-check" ((Get-Content .factory/runs.txt).Count) $runsBefore
+$m2 = Get-Content .factory/metrics.jsonl | Select-Object -Last 1 | ConvertFrom-Json
+Expect "metrics count the repair" $m2.final_repairs 1
+Expect "metrics count tests changed after red" $m2.tests_changed_after_red 1
+Expect "metrics count earlier-test runs" ($m2.feature_test_runs -ge 1) $true
+Expect "the merge request names tests changed after red" ((Get-Content .factory/pr-body.md -Raw) -match 'Tests changed after red:\*\* task 2') $true
+Expect "the retro asks about the changed test" ((Get-Content (Join-Path (git rev-parse --git-common-dir) 'factory/retros/001-v2.md') -Raw) -match 'changed after red') $true
+
+Expect "the retro refuses a plugin change (bucket)" (F decide --bucket harness-gap --change "x" --metric first_pass_rate) 1
+ExpectOutput "it says the retro is context only" @('decide', '--bucket', 'harness-gap', '--change', 'x', '--metric', 'first_pass_rate') 'never the plugin'
+Expect "the retro refuses a plugin change (where)" (F decide --bucket context-gap --change "x" --metric first_pass_rate --where plugin) 1
+ExpectOutput "a context change is recorded in the repo" @('decide', '--bucket', 'context-gap', '--change', 'map line for tests/App.Tests', '--metric', 'first_pass_rate') 'lives in repo'
+
+Expect "next build starts" (F start specs/002-again.md) 0
+F red 1 --test (Green 21) | Out-Null
+Pass 21
+F check 1 | Out-Null; F commit 1 | Out-Null
+New-Item BROKEN -ItemType File | Out-Null
+git add BROKEN; git commit -qm "a break the repair does not fix"
+Expect "first full-check failure: repair try" (F final-check) 1
+Expect "second full-check failure stops the build" (F final-check) 2
+Pop-Location
+
+# Flaky re-run in the full check: a test that fails once in a file the branch never touched is re-run alone, then the
+# full check runs again. Needs a real xUnit project.
+if (-not (Test-Path env:FACTORY_TEST_SKIP_DOTNET_TESTS)) {
+    $dir5 = Join-Path ([IO.Path]::GetTempPath()) ("factory-flaky-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory $dir5 | Out-Null
+    Push-Location $dir5
+    git init -q -b main
+    git config user.email test@example.com
+    git config user.name test
+    New-Item -ItemType Directory .factory, specs, tests/Flaky.Tests | Out-Null
+    Copy-Item $fc .factory/factory.cs
     Set-Content tests/Flaky.Tests/Flaky.Tests.csproj @'
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPackable>false</IsPackable></PropertyGroup>
@@ -330,70 +420,28 @@ public class TimingTests
     public void Sometimes()
     {
         var once = System.Environment.GetEnvironmentVariable("FLAKY_ONCE")!;
-        var always = System.Environment.GetEnvironmentVariable("FLAKY_ALWAYS")!;
-        if (System.IO.File.Exists(always)) throw new System.Exception("always fails");
         if (System.IO.File.Exists(once)) { System.IO.File.Delete(once); throw new System.Exception("fails once"); }
     }
 }
 '@ -Encoding ascii
-    $env:FLAKY_ONCE = Join-Path $dir2 'flaky-once'
-    $env:FLAKY_ALWAYS = Join-Path $dir2 'flaky-always'
+    $env:FLAKY_ONCE = Join-Path $dir5 'flaky-once'
+    Set-Content .factory/config.json '{"check": "dotnet test tests/Flaky.Tests", "claude_md_check": false, "format": false}' -Encoding ascii
+    Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`nbin/`nobj/" -Encoding ascii
+    Set-Content specs/001-flaky.md "# Plan: flaky`n$good2`n### Task 1: change`n$t" -Encoding ascii
     dotnet build tests/Flaky.Tests -v q --nologo 2>&1 | Out-Null
-}
-git add -A; git commit -qm init
-F start specs/001-fast.md | Out-Null
-F red 1 --test "exit 1" | Out-Null
-
-Set-Content src/Ui/View.cs 'class View {}' -Encoding ascii
-$expectUi = if ($flakyProj) { '1 of 2 test projects \(Ui\.Tests\)' } else { '1 of 3 test projects \(Ui\.Tests\)' }
-ExpectOutput "a Ui change runs only the Ui tests" @('check', '1') $expectUi
-Expect "the affected command got the project" ((Get-Content .factory/last-check.txt -Raw) -match 'AFFECTED tests/Ui.Tests/Ui.Tests.csproj') $true
-Set-Content src/Core/Rule.cs 'class Rule {}' -Encoding ascii
-ExpectOutput "a Core change also runs the tests of projects that use Core" @('check', '1') 'Core\.Tests, Ui\.Tests'
-Set-Content Directory.Build.props '<Project />' -Encoding ascii
-ExpectOutput "a repo-wide file runs the full check" @('check', '1') 'Full check: Directory\.Build\.props is used by the whole repo'
-Remove-Item Directory.Build.props
-Expect "affected attempts are recorded" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[0].affected_checks -ge 2) $true
-
-if (-not $flakyProj) {
-    F check 1 | Out-Null
-    Expect "task 1 commits" (F commit 1) 0
-    Set-Content .factory/config.json '{"check": "dotnet test tests/Flaky.Tests"}' -Encoding ascii
-    git commit -qam "check runs the real test"
-    F red 2 --test "exit 1" | Out-Null
-    Set-Content src/Ui/Window.cs 'class Window {}' -Encoding ascii
+    git add -A; git commit -qm init
+    F start specs/001-flaky.md | Out-Null
+    F red 1 --test (Green 1) | Out-Null
+    Pass 1
+    F check 1 | Out-Null; F commit 1 | Out-Null
     New-Item flaky-once -ItemType File | Out-Null
-    ExpectOutput "a test that fails once in an untouched file is re-run and passes" @('check', '2') 'FLAKY: Flaky\.Tests\.TimingTests\.Sometimes'
-    Expect "the flaky pass is a first-try pass" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].attempts) 1
+    ExpectOutput "a test that fails once in an untouched file is re-run in the full check" @('final-check') 'FLAKY: Flaky\.Tests\.TimingTests\.Sometimes'
     Expect "the flaky test is kept for the retro" ([bool]((Get-Content .factory/state.json -Raw | ConvertFrom-Json).flaky)) $true
-    Expect "task 2 commits" (F commit 2) 0
-    F red 3 --test "exit 1" | Out-Null
-    Set-Content src/Ui/Menu.cs 'class Menu {}' -Encoding ascii
-    New-Item flaky-always -ItemType File | Out-Null
-    Expect "a test that fails twice is a real failure" (F check 3) 1
-    Remove-Item flaky-always
-    Add-Content tests/Flaky.Tests/TimingTests.cs '// the task changed this file'
-    New-Item flaky-once -ItemType File | Out-Null
-    Expect "a failing test in a file the task changed is not re-run" (F check 3) 1
-    Remove-Item flaky-once -ErrorAction SilentlyContinue
-    F check 3 | Out-Null
-    Expect "task 3 commits" (F commit 3) 0
-    # finish runs the full check as the gate before the merge request: a new problem there stops the build.
-    if ($onWindows) {
-        Set-Content full.cmd "@echo off`r`necho error: new problem only the full check sees`r`nexit /b 1" -Encoding ascii
-        Set-Content .factory/config.json '{"check": ".\\full.cmd", "claude_md_check": false}' -Encoding ascii
-    } else {
-        Set-Content full.sh "echo 'error: new problem only the full check sees'`nexit 1" -Encoding ascii
-        Set-Content .factory/config.json '{"check": "sh full.sh", "claude_md_check": false}' -Encoding ascii
-    }
-    git add -A; git commit -qm "full check finds a problem"
-    Expect "finish stops on a new problem in the full check" (F finish) 2
+    Pop-Location
 }
-Pop-Location
 
-# Fast stage (v0.1.29): a passing done-when test over the time budget fails the check (not counted as an attempt)
-# unless it is tagged Slow; check_fast runs every attempt and check_slow after it passes; a failing done-when test
-# stops the check there (fail fast). Needs real xUnit tests.
+# Time budget (v0.1.29): a passing done-when test over the time budget fails the check (not counted as an attempt)
+# unless it is tagged Slow; a failing done-when test stops the attempt there (fail fast). Needs real xUnit tests.
 if (-not (Test-Path env:FACTORY_TEST_SKIP_DOTNET_TESTS)) {
     $dir3 = Join-Path ([IO.Path]::GetTempPath()) ("factory-budget-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory $dir3 | Out-Null
@@ -427,14 +475,10 @@ public class T
     $env:BROKEN = Join-Path $dir3 'broken'
     if ($onWindows) {
         Set-Content full.cmd "@echo off`r`necho FULL CHECK" -Encoding ascii
-        Set-Content fast.cmd "@echo off`r`necho FAST %*" -Encoding ascii
-        Set-Content slow.cmd "@echo off`r`necho SLOW %*" -Encoding ascii
-        Set-Content .factory/config.json '{"check": ".\\full.cmd", "check_fast": ".\\fast.cmd {tests}", "check_slow": ".\\slow.cmd {tests}", "format": false}' -Encoding ascii
+        Set-Content .factory/config.json '{"check": ".\\full.cmd", "format": false}' -Encoding ascii
     } else {
         Set-Content full.sh "echo FULL CHECK" -Encoding ascii
-        Set-Content fast.sh 'echo FAST $1' -Encoding ascii
-        Set-Content slow.sh 'echo SLOW $1' -Encoding ascii
-        Set-Content .factory/config.json '{"check": "sh full.sh", "check_fast": "sh fast.sh {tests}", "check_slow": "sh slow.sh {tests}", "format": false}' -Encoding ascii
+        Set-Content .factory/config.json '{"check": "sh full.sh", "format": false}' -Encoding ascii
     }
     Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`nbin/`nobj/" -Encoding ascii
     $good3 = "Status: Approved 2026-10-23`n## Glossary`n| Term | Meaning |`n|---|---|`n| Rule | a check |`n## Differences from existing behaviour`nnone`n## Tasks"
@@ -443,27 +487,25 @@ public class T
     dotnet build tests/P.Tests -v q --nologo 2>&1 | Out-Null
     git add -A; git commit -qm init
     F start specs/001-budget.md | Out-Null
-    F red 1 --test "exit 1" | Out-Null
+    F red 1 --test (Green 1) | Out-Null
+    Pass 1
     Set-Content src/Core/Rule.cs 'class Rule {}' -Encoding ascii
     ExpectOutput "a done-when test over the time budget fails the check" @('check', '1', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Waits') 'slow test only\. Not counted as an attempt'
     Expect "the slow test is named with the fix" ((Get-Content .factory/last-check.txt -Raw) -match 'SLOWTEST: P\.Tests\.T\.Waits') $true
     Expect "an over-budget test is not an attempt" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[0].attempts) 0
-    ExpectOutput "a slow test tagged Slow passes the budget, then the fast and Slow stages run" @('check', '1', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.TaggedWaits') 'Running the tests tagged Slow'
-    $lc = Get-Content .factory/last-check.txt -Raw
-    Expect "the fast stage got the test projects" ($lc -match 'FAST tests/P\.Tests/P\.Tests\.csproj') $true
-    Expect "the Slow stage ran after it" ($lc -match 'SLOW tests/P\.Tests/P\.Tests\.csproj') $true
+    ExpectOutput "a slow test tagged Slow passes the budget" @('check', '1', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.TaggedWaits') 'PASS: task 1'
     Expect "task 1 commits" (F commit 1) 0
-    F red 2 --test "exit 1" | Out-Null
+    F red 2 --test (Green 2) | Out-Null
+    Pass 2
     Set-Content src/Core/Rule2.cs 'class Rule2 {}' -Encoding ascii
     New-Item broken -ItemType File | Out-Null
-    ExpectOutput "a failing done-when test stops the check there" @('check', '2', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Broken') 'Fail fast'
-    Expect "the fast stage did not run" ((Get-Content .factory/last-check.txt -Raw) -match 'FAST ') $false
+    Expect "a failing done-when test fails the attempt" (F check 2 --test 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Broken') 1
+    Expect "the earlier tasks' tests did not run after it" ((Get-Content .factory/last-check.txt -Raw) -match 'earlier tests') $false
     Expect "a fail-fast attempt still counts" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].attempts) 1
     Remove-Item broken
     Set-Content .factory/config.json ((Get-Content .factory/config.json -Raw).Replace('"format": false', '"format": false, "test_budget_seconds": 0, "claude_md_check": false')) -Encoding ascii
     git commit -qam "budget off"
     Set-Content tests/P.Tests/U.cs "namespace P.Tests;`npublic class U { [Xunit.Fact, Xunit.Trait(`"Category`", `"Slow`")] public void Real() { } }" -Encoding ascii
-    F red 2 --test "exit 1" | Out-Null
     ExpectOutput "with the budget off, a slow untagged test passes" @('check', '2', '--test', 'dotnet test tests/P.Tests --filter FullyQualifiedName=P.Tests.T.Waits') 'PASS: task 2'
     Expect "the time per check step is recorded" ([bool]((Get-Content .factory/state.json -Raw | ConvertFrom-Json).tasks[1].step_seconds.done_when -ge 0)) $true
     Expect "task 2 commits" (F commit 2) 0
@@ -523,13 +565,18 @@ ExpectOutput "the route says why it is hardest" @('route', '5') 'hardest task'
 ExpectOutput "8 non-test files are hardest, and no first try runs on Fable" @('route', '6') 'model: opus\s+effort: xhigh'
 ExpectOutput "a docs file is not a second project" @('route', '7') 'model: opus\s+effort: high'
 Expect "route records why each try got its model" ((Get-Content .factory/state.json -Raw) -match '"route_why"') $true
-# Check only at the end (v0.1.32): "check_each_task": false runs only the done-when test per attempt.
-Set-Content .factory/config.json '{"check": "exit 1", "check_each_task": false}' -Encoding ascii
-Expect "red before the deferred check" (F red 1 --test "exit 1") 0
-ExpectOutput "with check_each_task false, only the done-when test runs" @('check', '1', '--test', 'exit 0') 'PASS: task 1'
-Expect "the deferred check is counted" ((Get-Content .factory/state.json -Raw) -match '"deferred_checks"') $true
+# Check only at the end (default since v0.2.0): an attempt runs only tests; "check_each_task": true adds the full check.
 Set-Content .factory/config.json '{"check": "exit 1"}' -Encoding ascii
-Expect "by default every attempt runs the check" (F check 1 --test "exit 0") 1
+Expect "red before the check" (F red 1 --test (Green 1)) 0
+Pass 1
+ExpectOutput "by default an attempt runs only the tests" @('check', '1') 'PASS: task 1'
+Set-Content .factory/config.json '{"check": "exit 1", "check_each_task": true}' -Encoding ascii
+Expect "check_each_task true runs the full check every attempt" (F check 1) 1
+# A stopped build skips the full check at finish (v0.1.33): nothing goes to a merge request.
+Set-Content .factory/config.json '{"check": "echo ran> check-ran.txt", "claude_md_check": false}' -Encoding ascii
+F stop "test stop" | Out-Null
+ExpectOutput "finish on a stopped build says it skips the full check" @('finish') 'full check is skipped'
+Expect "finish on a stopped build does not run the check" (Test-Path check-ran.txt) $false
 Pop-Location
 
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }

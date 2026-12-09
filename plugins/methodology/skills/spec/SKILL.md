@@ -22,9 +22,9 @@ If the idea is a tiny change, a single bug, or a medium change with an obvious a
 ## 2. Interview: the gap checklist
 Research on coding agents shows they uncover less than half of a user's hidden requirements when they interview free-form, and they miss behaviour gaps more than simple ones. So work from a fixed list, not from memory.
 
-**a. Sketch the tasks first** (in your head or your reply, not on disk): a few files and one behaviour each.
+**a. Sketch the tasks first** (in your head or your reply, not on disk). Aim for **2 to 4 tasks** per feature: each a slice a user would notice, a few files, done in one fresh subagent. A task costs a fixed setup (a fresh agent reads the rules and code, red, check, commit), so do not split work that fits in one.
 
-**b. Fill the gap checklist for every task from the code** (Explore subagent if needed). For each case below, write what happens, or `n/a (reason)`:
+**b. Fill the gap checklist ONCE for the whole feature, from the code** (Explore subagent if needed). For each case below, write what happens, or `n/a (reason)`, and for each case that applies, the task whose test covers it:
 
 | Case | Ask yourself |
 |---|---|
@@ -36,7 +36,7 @@ Research on coding agents shows they uncover less than half of a user's hidden r
 | Who else uses it | Other code, tests, docs or settings that read, call or reference what this task changes, renames or deletes (search the repo). |
 | Typed input | Text the user types or pastes (search, filter, parse, validate). If it applies, it needs the exact input -> output table (step 3). |
 
-**c. Show your answers as assumptions, all at once:** a short list "I assumed: ..." per task, for everything the code answered. The user replies with the numbers that are wrong. This is quick for them and catches wrong guesses before they become code.
+**c. Show your answers as assumptions, all at once:** one numbered list "I assumed: ...", for everything the code answered. The user replies with the numbers that are wrong. This is quick for them and catches wrong guesses before they become code.
 
 **d. Ask only the real decisions, one at a time** (the `AskUserQuestion` tool when available), hardest and most consequential first. Offer 2-4 likely answers plus "other". Ask in terms of what the user will *see* ("the call ends and shows 'Disconnected'"), not code. There is no question limit: stop when no checklist row is blank. Also cover who uses it and why, the main flow, out of scope, and anything needing a new dependency or decision.
 
@@ -46,10 +46,10 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 
 ## 3. Plan file
 - Write the plan in your reply first (not to disk yet), using `plan-template.md` next to this skill.
-- Every task is small enough for one fresh subagent: a few files, one behavior.
+- 2 to 4 tasks, each small enough for one fresh subagent: a few files, one behaviour a user would notice.
 - Every task has at least one done-when written as **Given / When / Then**, with real example input and a result a user would notice. No vague ones like "login works".
 - Name the files and interfaces each task touches, what is out of scope, any new dependency, any decision that needs an ADR, and one end-to-end check for the whole feature.
-- Every task has its **Gap checklist** table (the 7 rows from step 2, each answered or `n/a (reason)`), and one `Scenario: Tricky:` per row that applies, so each case gets a test. A docs-only task writes `Gap checklist: none (<reason>)` instead. Every task also gets a `Scenario: Tricky:` for the input most likely to break it, or `Tricky inputs: none (<reason>)`. List differences from existing behaviour (or "none"). `/build` refuses a plan without these (missing rows, `n/a` without a reason, fewer Tricky scenarios than cases that apply, or any `NEEDS DECISION`), and refuses a plan that mentions a file that doesn't exist and isn't in a task's Files line or marked (new).
+- The plan has ONE `## Gap checklist` section (the 7 rows from step 2, each answered or `n/a (reason)`, with a Task column naming the task that tests each case that applies). That task gets one `Scenario: Tricky:` per case it owns, so each case gets a test. List differences from existing behaviour (or "none"). `/build` refuses a plan without these (missing rows, `n/a` without a reason, a case that applies with no task, a task with fewer Tricky scenarios than the cases it owns, or any `NEEDS DECISION`), and refuses a plan that mentions a file that doesn't exist and isn't in a task's Files line or marked (new).
 - **Adversarial pass, for any task that parses, masks, redacts, escapes, normalizes or validates text** (`/build` spots these by those words). Before approval, play the attacker: list at least 5 awkward inputs for the task (other spellings and casing, quotes and escaped quotes, JSON and `key=value` forms, separators such as `:` `=` `=>` `:=`, numbers in names, spaces, empty values, line breaks, very long input, and every case a past retro or review found). Ask the user to accept, change or drop each one, one question at a time. Each accepted input becomes a row of an exact table in the task's Done-when, with the exact output, not a description:
   ```
   | Input | Output |
@@ -61,7 +61,7 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 
 ## 4. Approve
 - Before approval, launch a **fresh edge-case reviewer** (a general-purpose subagent, read-only) with only the plan text and the repo: "Find cases in the gap checklist that are wrong or missing for this codebase." Add a Tricky scenario for each real one, or ask the user about it.
-- Go through the approval checklist at the end of the template with the user, item by item.
+- Check the approval checklist at the end of the template yourself. Show the user the plan with the checklist result in ONE message: "All items pass" or the numbers that fail and why. The user approves, or replies with what to change. Do not walk through the items one by one.
 - If anything fails, or the user says "not yet", go back to step 2 for the missing part. The user can also edit the plan directly (Ctrl+G).
 - Continue only when the user clearly says the plan is approved.
 
