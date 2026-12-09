@@ -30,7 +30,8 @@
 // "flaky_rerun" (false: never re-run a failed test alone), "check_fast" (v0.1.29: the per-attempt check with tests
 // tagged Slow left out, "{tests}" as above; all test projects when every one is reached), "check_slow" (the Slow tests
 // of the same projects, run once the fast check passes), "test_budget_seconds" (default 2, 0 = off: a passing
-// done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow).
+// done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow), "check_each_task"
+// (v0.1.32, default true; false: an attempt runs only the done-when tests and the full check runs once at finish).
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- report [--days N] [--html] (summary; --html writes and opens a page with charts)
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
@@ -278,11 +279,24 @@ void Check(string taskId, string? testCmd)
     // Fail fast (v0.1.29): when the task's own tests fail, the rest of the check cannot pass, so it does not run.
     var doneWhenFailed = results.Any(r => !r.Ok);
     var (code, output) = (0, "");
+    // Check only at the end (v0.1.32): with "check_each_task": false, an attempt runs only the task's own done-when
+    // tests (which build the projects they use). The full check runs once at finish, which stops the build on any new
+    // problem, so nothing reaches the merge request unchecked; a break found there is found later and costs more.
+    var deferCheck = config["check_each_task"] is JsonValue each && each.GetValueKind() == JsonValueKind.False;
     if (doneWhenFailed)
     {
         task["fail_fast"] = (task["fail_fast"]?.GetValue<int>() ?? 0) + 1;
         newProblemLines = results.Where(r => !r.Ok).SelectMany(r => ProblemLines(r.Output)).OrderBy(x => x).ToList();
         Console.WriteLine("Fail fast: the done-when test did not pass, so the rest of the check was skipped.");
+        AddTestTime(task, clock);
+    }
+    else if (deferCheck)
+    {
+        task["deferred_checks"] = (task["deferred_checks"]?.GetValue<int>() ?? 0) + 1;
+        output = "Skipped: \"check_each_task\" is false in .factory/config.json. The full check runs once at finish.";
+        Console.WriteLine(testCmd != null
+            ? "Done-when tests passed. The rest of the check runs once at finish (\"check_each_task\": false)."
+            : "No done-when test and \"check_each_task\" is false: nothing runs now. The full check runs once at finish.");
         AddTestTime(task, clock);
     }
     else
@@ -615,6 +629,7 @@ void Finish()
         ["over_budget"] = tasks.Sum(t => t["over_budget"]?.GetValue<int>() ?? 0),
         ["fail_fast"] = tasks.Sum(t => t["fail_fast"]?.GetValue<int>() ?? 0),
         ["fast_checks"] = tasks.Sum(t => t["fast_checks"]?.GetValue<int>() ?? 0),
+        ["deferred_checks"] = tasks.Sum(t => t["deferred_checks"]?.GetValue<int>() ?? 0),
         ["slow_tags_added"] = SlowTagsAdded(baseRef),
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
