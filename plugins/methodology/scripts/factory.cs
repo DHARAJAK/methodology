@@ -1126,14 +1126,15 @@ void TaskBrief(string taskId)
 }
 
 // Model routing: the plan's own task text decides how hard the task is, so the choice is the same every run.
-// Size (v0.1.30): large = async, dispose, cancel, timers, threads or media words, or 2+ non-test projects; medium = 3+
+// Size (v0.1.30, docs left out in v0.1.31): large = async, dispose, cancel, timers, threads or media words, or 2+ non-test projects; medium = 3+
 // non-test files or an input/output table; hardest = threads or media across 2+ projects, or 8+ non-test files.
 // Four sizes, each with its own ladder of three tries (MaxAttempts). The size picks where a task starts; each real
 // failed attempt moves the next implementer one step along its ladder, always to a setting that thinks harder:
 //   small    Sonnet xhigh   -> Opus high   -> Fable high
 //   medium   Opus medium    -> Opus high   -> Fable high
 //   large    Opus high      -> Fable high  -> Fable xhigh
-//   hardest  Fable medium   -> Fable high  -> Fable xhigh
+//   hardest  Opus xhigh     -> Fable high  -> Fable xhigh
+// No size starts on Fable (v0.1.31): Fable is the rescue for a failed try, never the first try.
 // "fable": false in .factory/config.json (accounts without Fable) runs Opus instead: Fable medium as Opus high,
 // Fable high and xhigh as Opus xhigh. "models": {"implementer": ...} fixes the model and keeps the ladder's effort;
 // "model_routing": false turns sizing off (Sonnet, no effort set).
@@ -1145,7 +1146,10 @@ void TaskBrief(string taskId)
     var files = Regex.Match(taskText, @"\*\*Files:\*\*(.*)").Groups[1].Value;
     var paths = Regex.Matches(files, @"`([^`]+)`").Select(m => m.Groups[1].Value.Replace('\\', '/')).ToList();
     // Test files and test projects are left out: every task adds tests, so counting them made every task look wide.
-    var src = paths.Where(p => !Regex.IsMatch(p, @"test", RegexOptions.IgnoreCase)).ToList();
+    // Docs (docs/, any .md file) are left out too (v0.1.31): many tasks add a line to docs/KNOWN-ISSUES.md, and
+    // counting docs as a second project sent one-project audio and SIP tasks to hardest (build 109).
+    var src = paths.Where(p => !Regex.IsMatch(p, @"test", RegexOptions.IgnoreCase)
+        && !Regex.IsMatch(p, @"(^|/)docs/|\.md$", RegexOptions.IgnoreCase)).ToList();
     var projects = src.Select(p => string.Join('/', p.Split('/').Take(Math.Max(1, p.Split('/').Length - 1)).Take(2))).Distinct().Count();
     // Tricky scenarios do not count toward size (v0.1.30): the gap checklist gives every task several, so they no
     // longer told hard tasks apart (build 107: every task came out hardest and started on Fable).
@@ -1177,7 +1181,7 @@ void TaskBrief(string taskId)
         new[] { ("sonnet", "xhigh"), ("opus", "high"), ("fable", "high") },
         new[] { ("opus", "medium"), ("opus", "high"), ("fable", "high") },
         new[] { ("opus", "high"), ("fable", "high"), ("fable", "xhigh") },
-        new[] { ("fable", "medium"), ("fable", "high"), ("fable", "xhigh") },
+        new[] { ("opus", "xhigh"), ("fable", "high"), ("fable", "xhigh") },
     };
     var (model, effort) = ladders[level][step];
     var noFable = config["fable"] is JsonValue nf && nf.GetValueKind() == JsonValueKind.False;
@@ -1206,6 +1210,10 @@ void RouteCommand(string taskId)
     // still matches, so per-model counts work for old and new builds alike.
     routes[attempt.ToString()] = effort != null ? $"{model} {effort}" : model;
     task["routes"] = routes;
+    // Why each try got its model, so a surprising choice can be read back from state.json (v0.1.31).
+    var whys = task["route_why"] as JsonObject ?? new JsonObject();
+    whys[attempt.ToString()] = why;
+    task["route_why"] = whys;
     Save(state);
     Console.WriteLine($"model: {model}");
     if (effort != null) Console.WriteLine($"effort: {effort}");

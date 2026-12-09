@@ -507,6 +507,9 @@ $tr
 ### Task 6: screen rebuild
 **Files:** ``src/Ui/K1.cs``, ``src/Ui/K2.cs``, ``src/Ui/K3.cs``, ``src/Ui/K4.cs``, ``src/Ui/K5.cs``, ``src/Ui/K6.cs``, ``src/Ui/K7.cs``, ``src/Ui/K8.cs``
 $tr
+### Task 7: audio fix with a known-issues line
+**Files:** ``src/Core/L.cs``, ``tests/Core.Tests/LTests.cs``, ``docs/KNOWN-ISSUES.md``
+$tr
 "@
 Set-Content specs/009-sizes.md $sizes -Encoding ascii
 git add -A; git commit -qm init
@@ -515,8 +518,11 @@ ExpectOutput "Tricky scenarios and test files do not make a task bigger" @('rout
 ExpectOutput "3 non-test files are medium" @('route', '2') 'model: opus\s+effort: medium'
 ExpectOutput "dispose makes a task large" @('route', '3') 'model: opus\s+effort: high'
 ExpectOutput "SIP in one project is large, not hardest" @('route', '4') 'model: opus\s+effort: high'
-ExpectOutput "a lock across two projects is hardest" @('route', '5') 'model: fable\s+effort: medium'
-ExpectOutput "8 non-test files are hardest" @('route', '6') 'model: fable\s+effort: medium'
+ExpectOutput "a lock across two projects is hardest, which starts on Opus xhigh" @('route', '5') 'model: opus\s+effort: xhigh'
+ExpectOutput "the route says why it is hardest" @('route', '5') 'hardest task'
+ExpectOutput "8 non-test files are hardest, and no first try runs on Fable" @('route', '6') 'model: opus\s+effort: xhigh'
+ExpectOutput "a docs file is not a second project" @('route', '7') 'model: opus\s+effort: high'
+Expect "route records why each try got its model" ((Get-Content .factory/state.json -Raw) -match '"route_why"') $true
 Pop-Location
 
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
