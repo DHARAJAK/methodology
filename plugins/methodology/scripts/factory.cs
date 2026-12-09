@@ -559,9 +559,13 @@ void Finish()
     }
 
     // Final full check (after the structure check, so a refusal comes before the slow part): new problems and complexity warnings compared to the baseline.
-    var (code, output) = Shell(Str(config, "check"));
+    // A stopped build skips it (v0.1.33): nothing goes to a merge request, so the result could not stop anything, and the
+    // check would run on the half-done attempt before it is stashed. new_problems and complexity_warnings stay empty.
+    var stoppedBuild = status == "stopped";
+    var (code, output) = stoppedBuild ? (0, "") : Shell(Str(config, "check"));
+    if (stoppedBuild) Console.WriteLine("Stopped build: the full check is skipped (no merge request follows). Recording the stop.");
     var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
-    var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
+    int? newProblems = stoppedBuild ? null : code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
     // The full check is the gate before the merge request (v0.1.27): attempts may have run only the affected
     // tests, so anything new here stops the build. A failure in a test file this branch never touched gets one
     // re-run alone first; if it passes, the whole check runs once more, because its later steps did not run.
@@ -583,7 +587,7 @@ void Finish()
             Stop(state, $"the full check before the merge request found {newProblems} new problem(s) that the task checks did not. See {LastCheckPath}.");
         }
     }
-    var complexity = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count;
+    int? complexity = stoppedBuild ? null : Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count;
 
     var planCommits = Git("log", "--format=%cI", "--", plan).Split('\n', StringSplitOptions.RemoveEmptyEntries);
     var specStart = planCommits.Length > 0 ? DateTimeOffset.Parse(planCommits[^1]) : DateTimeOffset.Parse(Str(state, "started"));

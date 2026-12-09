@@ -229,7 +229,9 @@ if ($onWindows) {
     Set-Content Leftover.cs 'class Leftover {}' -Encoding ascii
     F stop "test stop" | Out-Null
     ExpectOutput "a note before finish waits for this build" @('note', 'noted before finish') 'Noted for the 004-next retro'
-    F finish | Out-Null
+    $stoppedFinish = F finish | Out-String
+    Expect "finish skips the full check on a stopped build" ($stoppedFinish -match 'full check is skipped') $true
+    Expect "a stopped build records no new_problems" ((Get-Content .factory/metrics.jsonl -Tail 1) -match '"new_problems":null') $true
     Expect "finish stashes the unfinished work"   ([bool]((git stash list) -match '004-next task')) $true
     Expect "the changed file is back to committed" ((git status --porcelain -- notes.md) -eq $null) $true
     Expect "the new file went into the stash"     (Test-Path Leftover.cs) $false
@@ -530,6 +532,11 @@ ExpectOutput "with check_each_task false, only the done-when test runs" @('check
 Expect "the deferred check is counted" ((Get-Content .factory/state.json -Raw) -match '"deferred_checks"') $true
 Set-Content .factory/config.json '{"check": "exit 1"}' -Encoding ascii
 Expect "by default every attempt runs the check" (F check 1 --test "exit 0") 1
+# A stopped build skips the full check at finish (v0.1.33): nothing goes to a merge request.
+Set-Content .factory/config.json '{"check": "echo ran> check-ran.txt", "claude_md_check": false}' -Encoding ascii
+F stop "test stop" | Out-Null
+ExpectOutput "finish on a stopped build says it skips the full check" @('finish') 'full check is skipped'
+Expect "finish on a stopped build does not run the check" (Test-Path check-ran.txt) $false
 Pop-Location
 
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
