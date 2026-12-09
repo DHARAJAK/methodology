@@ -523,6 +523,13 @@ ExpectOutput "the route says why it is hardest" @('route', '5') 'hardest task'
 ExpectOutput "8 non-test files are hardest, and no first try runs on Fable" @('route', '6') 'model: opus\s+effort: xhigh'
 ExpectOutput "a docs file is not a second project" @('route', '7') 'model: opus\s+effort: high'
 Expect "route records why each try got its model" ((Get-Content .factory/state.json -Raw) -match '"route_why"') $true
+# Check only at the end (v0.1.32): "check_each_task": false runs only the done-when test per attempt.
+Set-Content .factory/config.json '{"check": "exit 1", "check_each_task": false}' -Encoding ascii
+Expect "red before the deferred check" (F red 1 --test "exit 1") 0
+ExpectOutput "with check_each_task false, only the done-when test runs" @('check', '1', '--test', 'exit 0') 'PASS: task 1'
+Expect "the deferred check is counted" ((Get-Content .factory/state.json -Raw) -match '"deferred_checks"') $true
+Set-Content .factory/config.json '{"check": "exit 1"}' -Encoding ascii
+Expect "by default every attempt runs the check" (F check 1 --test "exit 0") 1
 Pop-Location
 
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }

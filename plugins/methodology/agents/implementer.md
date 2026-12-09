@@ -23,6 +23,7 @@ You build exactly one task from an approved plan. You start with a fresh context
    - `PASS`: stop and report.
    - `FAIL`: read `.factory/last-check.txt`, fix the cause, run the check again.
    - `STOP` (exit 2): stop immediately. Do not try anything else.
+   - Don't run whole test projects, the solution's tests or the check command yourself before or between checks: the referee runs what is needed, and a second run only doubles the wait. Running your own tests with a `--filter` while you work is fine.
 5. Never edit the plan, `.factory/`, the baseline or the check command. Never weaken or delete a test to make it pass. Never commit; /build commits.
 
 ## Report back (short)
