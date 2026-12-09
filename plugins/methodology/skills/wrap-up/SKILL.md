@@ -1,6 +1,6 @@
 ---
 name: wrap-up
-description: At the end of a session or a /build, propose changes to the files that steer Claude (CLAUDE.md, .claude/rules/, the spec template, the roadmap), each with evidence, for the user to accept later. Never edits those files.
+description: At the end of a session or a /build, propose changes to the files that steer Claude (CLAUDE.md, folder CLAUDE.md files, .claude/rules/, the roadmap), each with evidence, for the user to accept later. Never edits those files.
 ---
 
 # /wrap-up
@@ -11,8 +11,9 @@ The referee is `dotnet run "${CLAUDE_PLUGIN_ROOT}/scripts/factory.cs" -- <comman
 
 ## 1. Compare what happened with what the files say
 - Look at what changed in this session or build: `git log` and `git diff` since it started, the retro notes (for a build), decisions the user stated in the conversation.
-- Read the files that steer Claude: `CLAUDE.md`, `.claude/rules/*.md`, the spec template, and the roadmap or status doc if the repo has one (for example `docs/ROADMAP.md`).
+- Read the files that steer Claude: the root `CLAUDE.md`, `CLAUDE.md` files in folders, `.claude/rules/*.md`, and the roadmap or status doc if the repo has one (for example `docs/ROADMAP.md`).
 - Find only real mismatches: a status that is now wrong, a decision the user made that no file records, a new project, folder or pattern that is undocumented, a rule that caused a mistake or a wasted attempt.
+- The goal is that the next session finds things from the context files, without searching: a new folder or main class gets a map line in the closest `CLAUDE.md`. Never propose changes to the methodology plugin itself.
 
 ## 2. Write at most 3 proposals, most important first
 For each, write a file `.factory/proposal.txt` with exactly these lines, then run `factory propose --file .factory/proposal.txt`:

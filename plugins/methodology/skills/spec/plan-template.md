@@ -37,17 +37,7 @@ Spec number: <NNN>
   When <the same action>
   Then <what must happen>
   ```
-  (Only for a task with no awkward input at all, such as docs only: replace the Tricky scenario with a line "Tricky inputs: none" followed by the reason in brackets.)
-- **Gap checklist** (every row answered, or `n/a (reason)`; each row that applies gets its own `Scenario: Tricky:` above. Docs-only task: one line "Gap checklist: none" and the reason in brackets):
-  | Case | What happens |
-  |---|---|
-  | Interrupted | <cancel, window closes, sign out or call ends mid-way: what happens> |
-  | Two at once | <double press, two requests in flight, older answer last: which wins> |
-  | Slow or down | <server, network, device or line slow or failing: what the user sees> |
-  | Old data | <values saved before this change: how they are read or migrated> |
-  | Session ends | <login expires or role changes mid-flow: what is cleared> |
-  | Who else uses it | <files, tests, docs that use what this task changes, renames or deletes> |
-  | Typed input | <text the user types: see the input -> output table> |
+  (One `Scenario: Tricky:` for each gap-checklist case this task owns. A task that owns none needs none.)
 - **Input → output** (only for a task that parses, masks, redacts, escapes, normalizes or validates text; at least 5 rows from the adversarial pass, each one exact):
   | Input | Output |
   |---|---|
@@ -62,6 +52,18 @@ Spec number: <NNN>
 ### Task 2: <name>
 ...
 
+## Gap checklist
+Every row answered, or `n/a (reason)`. Each row that applies names the task whose `Scenario: Tricky:` tests it.
+| Case | What happens | Task |
+|---|---|---|
+| Interrupted | <cancel, window closes, sign out or call ends mid-way: what happens> | <Task N> |
+| Two at once | <double press, two requests in flight, older answer last: which wins> | <Task N> |
+| Slow or down | <server, network, device or line slow or failing: what the user sees> | <Task N> |
+| Old data | <values saved before this change: how they are read or migrated> | <Task N> |
+| Session ends | <login expires or role changes mid-flow: what is cleared> | <Task N> |
+| Who else uses it | <files, tests, docs that use what this feature changes, renames or deletes> | <Task N> |
+| Typed input | <text the user types: see the task's input -> output table> | <Task N> |
+
 ## End-to-end check
 <one Given/When/Then scenario for the whole feature. A task repeats it as "Scenario: End-to-end:", so it gets a test>
 
@@ -73,12 +75,11 @@ Spec number: <NNN>
 - [ ] Glossary terms are used consistently in the plan.
 - [ ] Out of scope is listed.
 - [ ] Files and interfaces are named for every task.
-- [ ] Every task is small: a few files, one behavior.
+- [ ] 2 to 4 tasks, each a few files and one behaviour a user would notice.
 - [ ] Every task has at least one Given/When/Then with real example data and a user-visible result.
 - [ ] New dependencies are listed (or "none").
 - [ ] Decisions needing an ADR are listed (or "none").
-- [ ] Every task has a `Scenario: Tricky:` for its most awkward input, or `Tricky inputs: none (reason)`.
-- [ ] Every task's gap checklist has all 7 rows answered (or `n/a (reason)`), and each row that applies has its own Tricky scenario.
+- [ ] The gap checklist has all 7 rows answered (or `n/a (reason)`), and each row that applies names a task with its own Tricky scenario.
 - [ ] Nothing is left open: every question is answered, written as an assumption, or moved to Out of scope.
 - [ ] A fresh edge-case reviewer read the plan, and its real findings are in.
 - [ ] Every file the plan mentions exists, is in a task's Files line, or is marked (new).

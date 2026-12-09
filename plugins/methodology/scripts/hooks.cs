@@ -6,7 +6,6 @@
 //                  default specs/), the plan being built and .factory/ are read-only
 //   no-raw-commit  before a git commit: during /build, only "factory commit" may commit;
 //                  --no-verify (skipping the secrets scan) is never allowed
-//   format         after an edit: formats the changed .cs file (whitespace only, fast)
 //   stop           when Claude wants to finish: refuses while /build has uncommitted tasks;
 //                  once a build has stopped or finished, tells you with a Windows notification (once)
 //   notify         Claude Code is waiting for you (Notification event): Windows notification
@@ -99,12 +98,7 @@ switch (hook)
             break;
         }
     case "format":
-        {
-            var rel = RelativePath(input["tool_input"]?["file_path"]?.GetValue<string>());
-            if (rel.EndsWith(".cs") && File.Exists(rel))
-                Run("dotnet", "format", "whitespace", "--folder", "--include", rel);
-            break;
-        }
+        break; // removed in v0.2.0 (the referee formats changed files before each check); kept so old settings don't fail
     case "stop":
         {
             var status = state?["status"]?.GetValue<string>() ?? "";
@@ -128,7 +122,7 @@ switch (hook)
         Toast("Claude Code needs you", input["message"]?.GetValue<string>() ?? "Claude is waiting for your answer.");
         break;
     default:
-        Console.Error.WriteLine("usage: hooks.cs lock-specs | no-raw-commit | format | stop | notify");
+        Console.Error.WriteLine("usage: hooks.cs lock-specs | no-raw-commit | stop | notify");
         break;
 }
 return 0;
@@ -193,16 +187,3 @@ void Toast(string title, string text)
     catch { /* a missed notification must never break the hook */ }
 }
 
-void Run(string file, params string[] argList)
-{
-    var psi = new ProcessStartInfo(file) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
-    foreach (var a in argList) psi.ArgumentList.Add(a);
-    try
-    {
-        using var p = Process.Start(psi)!;
-        p.StandardOutput.ReadToEnd();
-        p.StandardError.ReadToEnd();
-        p.WaitForExit();
-    }
-    catch { /* formatting is best-effort; never block an edit over it */ }
-}

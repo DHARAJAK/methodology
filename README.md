@@ -21,21 +21,31 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
    - **Medium:** plan mode, Ctrl+G to edit, build, check, PR.
    - **Feature:** `/spec <idea>`, approve, `/clear`, `/build specs/<file>` (or the `specs` folder set in `.factory/config.json`). The build runs to the end without asking you anything; you get one message (and a Windows notification) when the MR is ready or the build needs you. Then `/verify`, merge the MR yourself, and run `/retro`.
 4. Context stays true: after every build (and when you type `/wrap-up` after any other session) Claude saves up to 3 **context proposals** for `CLAUDE.md`, `.claude/rules/`, the spec template or the roadmap, each with evidence (`factory propose`). It never edits those files itself, and the hooks lock `.claude/` during a build. Every session start reminds you of the ones waiting; in `/retro` you accept or reject each, and accepting asks you to approve the command, so only you can say yes. Accepted harness changes go on one `harness/context-<date>` branch.
-5. After every build, `/retro` turns the worst problem into ONE change (`factory decide`). The next `/build` waits until that decision is recorded. `factory report` shows whether each change moved its number, and `factory report --days 30 --html` opens them as a page with a chart per number across builds. Label bugs found after merge `escaped`.
+5. After every build, `/retro` first brings the repo's context up to date (map lines in the root `CLAUDE.md`, `.claude/rules/` and folder `CLAUDE.md` files, so the next session finds things without searching), then turns the worst problem into ONE context change (`factory decide`). It never suggests plugin changes. The next `/build` waits until that decision is recorded. `factory report` shows whether each change moved its number, and `factory report --days 30 --html` opens them as a page with a chart per number across builds. Label bugs found after merge `escaped`.
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
+
+## v0.2.0: lean loop
+Same flow (spec, spec review, edge cases, test-first tasks, retro gate), less machinery, and every attempt still tests the whole feature so far.
+- **Each attempt runs only tests:** the command `red` saw fail (always the same one, so red and green prove the same tests) and then the test commands of the tasks already committed in this build. A task that breaks an earlier one fails its own attempt. The full check runs once, at the end. `"check_each_task": true` brings back a full check per attempt; `"feature_tests": false` turns off the re-run of earlier tests.
+- **A run with zero tests is never red or green:** a filter that matches nothing (dotnet test prints "No test matches" and exits 0) is refused by `red` and fails `check` as a mechanical failure (not one of the 3 attempts).
+- **Tests changed after red are flagged, not blocked:** red records the task's test files; if they change before check, the attempt can still pass, but the task is named for the end review, the retro and the merge request (`tests_changed_after_red`). An implementer that finds a test contradicting the plan reports `TEST_WRONG`, and the build stops for `/spec` instead of bending the code.
+- **`factory final-check`:** the full check after the last task, run by `/build` at the same time as the review of the whole feature. New problems get ONE repair try (a fresh implementer, then final-check again, which commits the repair); a second failure stops the build. `finish` reuses a passing final-check when only docs changed since.
+- **Spec:** the gap checklist is answered once per feature (`## Gap checklist` with a Task column) instead of per task; aim for 2 to 4 tasks; approval is one message with the checklist result. Plans with per-task checklists still work.
+- **Retro:** context only (`spec-gap`, `context-gap`, `model-slip`; `harness-gap` and `--where plugin` are refused). A context-sync step proposes map lines for new folders, classes, commands and patterns.
+- **Removed:** the affected, fast and Slow check stages (`check_affected`, `check_fast`, `check_slow` are ignored) and the per-edit format hook (the referee formats changed files before each check). Metrics `affected_checks`, `fast_checks` and `deferred_checks` are gone; new ones: `feature_test_runs`, `tests_changed_after_red`, `final_repairs`, `final_check_minutes`.
 
 ## What's inside
 | Path | What it does |
 |---|---|
 | `plugins/methodology/skills/onboard` | `/onboard`: check command, baseline, safety rules, secrets scan |
 | `plugins/methodology/skills/spec` | `/spec`: interview, glossary, plan with Given/When/Then, approval checklist |
-| `plugins/methodology/skills/build` | `/build`: one fresh subagent per task, referee, per-task project review, Code Evaluation, PR; one uninterrupted run |
-| `plugins/methodology/skills/retro` | `/retro`: sort what went wrong into a bucket, pick ONE change, record it with `factory decide`; then accept or reject the waiting context proposals |
+| `plugins/methodology/skills/build` | `/build`: one fresh subagent per task, referee, optional per-task project review, the review and the full check side by side, one repair try, PR; one uninterrupted run |
+| `plugins/methodology/skills/retro` | `/retro`: context sync (CLAUDE.md, rules, folder CLAUDE.md), sort what went wrong into a bucket, pick ONE context change, record it with `factory decide`; then accept or reject the waiting context proposals |
 | `plugins/methodology/skills/wrap-up` | `/wrap-up`: at the end of a session, propose up to 3 changes to CLAUDE.md, rules or docs, each with evidence (`/build` does this itself) |
 | `plugins/methodology/agents/implementer.md` | Builds one task, test first (proves the test fails with `factory red`) |
-| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, finish (writes the retro), open-pr, decide, report |
-| `plugins/methodology/scripts/hooks.cs` | Lock the plan, no raw commit, format `.cs`, no finishing with open tasks, Windows notification when a build ends or Claude waits |
+| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, final-check, finish (writes the retro), open-pr, decide, report |
+| `plugins/methodology/scripts/hooks.cs` | Lock the plan, no raw commit, no finishing with open tasks, Windows notification when a build ends or Claude waits |
 | `plugins/methodology/hooks/hooks.json` | When each hook runs (only in onboarded repos) |
 | `plugins/methodology/templates/` | Safety settings and pre-commit hook that `/onboard` copies into a repo |
 | `plugins/methodology/scripts/test-factory.ps1` | Tests the referee in a throwaway repo |

@@ -70,24 +70,6 @@
         ]
       }
     ],
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dotnet",
-            "args": [
-              "run",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/hooks.cs",
-              "--",
-              "format"
-            ],
-            "timeout": 120
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "hooks": [
