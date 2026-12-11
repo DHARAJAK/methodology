@@ -16,7 +16,11 @@ If the idea is a tiny change, a single bug, or a medium change with an obvious a
 
 ## 1. Idea
 - Restate the idea in 2-3 lines and ask the user to confirm.
-- Use the Explore subagent to read the relevant code, `CLAUDE.md` and `<adrs>/`, so your questions are informed and the plan respects existing decisions.
+- **Look before you plan: three read-only agents at the same time** (one message with three Agent calls), so your questions are informed, the plan respects existing decisions, and nothing is built that already exists:
+  1. **Code:** the Explore subagent reads the relevant code, `CLAUDE.md` and `<adrs>/`.
+  2. **Reuse:** the `reuse-scout` agent of this plugin, with the idea, the output of `factory design` (libraries with versions, reference projects) and `docs/libraries.md` if it exists. It answers, with docs links: does a library we already use, or a reference project, already do this, and what is the recommended way to write it?
+  3. **Design** (only when `factory design` shows a design file and the idea touches a screen): the `design-checker` agent of this plugin, with the idea and the design file path. It lists what the screen must show (layout, words, colours, icons, states) as checks you can turn into Given/When/Then.
+  Run `factory design` first. If it says the design file is NOT FOUND, ask the user for the current path before planning screens.
 - If this follows up a stopped build, read its retro (`git rev-parse --git-common-dir`, then `factory/retros/<feature>.md`): the Evidence and "Notes for the next spec" sections are your brief. Every finding there needs a task or a line in Out of scope. If the notes name a git stash with the unfinished attempt, ask the user whether to build on it or start fresh. To build on it, tell them to run `git stash apply` for it and commit it (`git commit -m "wip: <feature> task N"`) before `/build`, and write the tasks to finish that code.
 
 ## 2. Interview: the gap checklist
@@ -49,6 +53,7 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 - 2 to 4 tasks, each small enough for one fresh subagent: a few files, one behaviour a user would notice.
 - Every task has at least one done-when written as **Given / When / Then**, with real example input and a result a user would notice. No vague ones like "login works".
 - Name the files and interfaces each task touches, what is out of scope, any new dependency, any decision that needs an ADR, and one end-to-end check for the whole feature.
+- **Every task gets a `**Reuse:**` line** from the reuse agent: the library call or reference code it uses, with the docs link (for example ``Reuse: SIPSorcery `SIPUserAgent.Hold()` (https://...)``), or `build new because <reason>`. When `.factory/config.json` has `"design"`, **every task also gets a `**Design:**` line**: the design file, the part of it, and its date (for example `Design: softphone-design.html, "Incoming call" panel (2026-12-10)`), or `n/a (<reason>)` for a task with no screen. A task whose Files include screen files (`.axaml`, `.xaml`, `.html`, `.css` ...) can't be `n/a`. `/build` refuses a plan without these lines. The design agent's checks become that task's Given/When/Then.
 - The plan has ONE `## Gap checklist` section (the 7 rows from step 2, each answered or `n/a (reason)`, with a Task column naming the task that tests each case that applies). That task gets one `Scenario: Tricky:` per case it owns, so each case gets a test. List differences from existing behaviour (or "none"). `/build` refuses a plan without these (missing rows, `n/a` without a reason, a case that applies with no task, a task with fewer Tricky scenarios than the cases it owns, or any `NEEDS DECISION`), and refuses a plan that mentions a file that doesn't exist and isn't in a task's Files line or marked (new).
 - **Adversarial pass, for any task that parses, masks, redacts, escapes, normalizes or validates text** (`/build` spots these by those words). Before approval, play the attacker: list at least 5 awkward inputs for the task (other spellings and casing, quotes and escaped quotes, JSON and `key=value` forms, separators such as `:` `=` `=>` `:=`, numbers in names, spaces, empty values, line breaks, very long input, and every case a past retro or review found). Ask the user to accept, change or drop each one, one question at a time. Each accepted input becomes a row of an exact table in the task's Done-when, with the exact output, not a description:
   ```
@@ -68,6 +73,7 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 ## 5. Record
 Only now may you write files:
 - Save the plan to `<specs>/<NNN>-<short-name>.md` (next free number), with `Status: Approved <YYYY-MM-DD>`.
+- Add what the reuse agent found that is new to `docs/libraries.md` (create it if missing): one line per finding, `<library> <version>: <job> -> <call or pattern> (<docs link>)`. The next spec reads this before searching the web.
 - For each decision the plan lists, write an ADR in `<adrs>/` using the next free number. Follow the format and index in that folder's README if it has one; otherwise create the folder and an index.
-- Commit only those files: `spec: <short-name>`. Do not start building.
+- Commit only those files (the plan, its ADRs, `docs/libraries.md`): `spec: <short-name>`. Do not start building.
 - Tell the user: "Plan approved and committed. Run `/build <specs>/<file>` when ready." After approval the plan is locked: changing it means running `/spec` again.

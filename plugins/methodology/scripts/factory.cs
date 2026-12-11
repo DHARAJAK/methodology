@@ -14,6 +14,8 @@
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- task   1   (only what task 1 needs from the plan: saves tokens per subagent)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- route  1   (model and effort for task 1's next implementer, from its size)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- final-check   (the full check once all tasks are committed; one repair try)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- fix "finding" | fix --file f (a review finding becomes a fix task in this build, v0.3.0)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- design      (where the finished design is, its date, and the reference projects, v0.3.0)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- stop "reason" (Code Evaluation failed: hand back to you)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- finish        (end of feature: metrics + PR body)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- open-pr [--dry-run] (GitHub PR or GitLab MR into the base branch)
@@ -31,7 +33,10 @@
 // "docs/adr"), "flaky_rerun" (false: never re-run a failed test alone), "test_budget_seconds" (default 2, 0 = off: a
 // passing done-when test slower than this fails the check, as a mechanical failure, unless tagged Slow),
 // "feature_tests" (default true; false: an attempt does not re-run the earlier tasks' tests), "check_each_task"
-// (default false since v0.2.0; true: every attempt also runs the full check).
+// (default false since v0.2.0; true: every attempt also runs the full check), "design" (path to the finished design,
+// for example an HTML file; v0.3.0), "references" (projects, folders or URLs to look in for existing solutions; v0.3.0).
+// With "design" or "references" in config, every task in a plan needs a "**Reuse:**" line, and with "design" a
+// "**Design:**" line too (start refuses without them).
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
 // worktrees and never pushed. The next start refuses until 'decide' records what changes because of it.
@@ -80,7 +85,9 @@ const int MaxPendingProposals = 5; // more than this and nobody reads them
 string[] HigherIsBetter = { "first_pass_rate", "done_when_coverage", "test_first_rate", "first_pass_rate_sonnet", "first_pass_rate_opus" };
 // The retro changes this repo's context only (v0.2.0): the plan, CLAUDE.md, .claude/rules/, folder CLAUDE.md files.
 // Ideas for the plugin itself are not retro decisions.
-string[] Buckets = { "spec-gap", "context-gap", "model-slip" };
+// v0.3.0: design-gap (built from an old or unread design) and reinvention (wrote what a library already does).
+string[] Buckets = { "spec-gap", "context-gap", "model-slip", "design-gap", "reinvention" };
+const int MaxFixTasks = 5; // review findings turned into fix tasks in one build (v0.3.0); more means the plan was wrong
 
 if (args.Length == 0) Usage();
 switch (args[0])
@@ -101,6 +108,8 @@ switch (args[0])
     case "proposals": Proposals(args.Contains("--count")); break;
     case "proposal": if (args.Length < 3) Usage(); DecideProposal(args[1], args.Contains("--accept"), Option("--reject")); break;
     case "decide": Decide(Option("--bucket"), Option("--change"), Option("--metric"), Option("--where"), Option("--none"), Option("--feature")); break;
+    case "fix": if (args.Length < 2) Usage(); Fix(NoteText()); break;
+    case "design": DesignCommand(); break;
     case "stop": StopCommand(args.Length > 1 ? args[1] : "stopped by /build"); break;
     case "report": Report(int.TryParse(Option("--days") ?? (args.Length > 1 ? args[1] : ""), out var d) ? d : 14, args.Contains("--html")); break;
     default: Usage(); break;
@@ -151,7 +160,8 @@ void Start(string plan)
     if (undecided.Count > 0)
         Die($"the last build ({string.Join(", ", undecided)}) has no retro decision. Run /retro, or: factory decide --none \"<reason>\"");
 
-    var planProblems = PlanProblems(text);
+    var startConfig = LoadJson(ConfigPath, "Run /onboard first.");
+    var planProblems = PlanProblems(text, startConfig);
     if (planProblems.Count > 0)
         Die("the plan has gaps the build would trip over. Fix them with /spec and approve again:\n  - " + string.Join("\n  - ", planProblems));
 
@@ -206,11 +216,15 @@ void Start(string plan)
         ["tasks"] = tasks,
         ["left_out"] = leftOut,
         ["same_goal_tries"] = earlier.Count + 1,
+        ["design"] = DesignInfo(startConfig, text),
     };
     Save(state);
     Console.WriteLine($"Started {feature} on branch {branch} with {tasks.Count} tasks.");
     if (stackedOn != null) Console.WriteLine($"Built on top of the stopped build {Str(stackedOn, "feature")}: its commits go into the same merge request, into {baseBranch}.");
     foreach (var t in tasks) Console.WriteLine($"  Task {Str(t!, "id")}: {Str(t!, "name")}");
+    if (state["design"]?["stale"]?.GetValue<bool>() == true)
+        Console.WriteLine($"Warning: the design file {Str(state["design"]!, "path")} changed on {Str(state["design"]!, "modified")}, after the date the plan's Design lines name. " +
+            "If the screens changed, rerun /spec; otherwise the retro will ask whether this build used an old design.");
     if (leftOut.Count > 0)
         Console.WriteLine($"Note: {leftOut.Count} untracked file(s) were already here (for example {leftOut[0]}). They stay out of every task commit.");
 }
@@ -527,17 +541,163 @@ void Commit(string taskId, string? message)
     task["ended"] = Now();
     task["commit"] = Git("rev-parse", "HEAD");
     var tasks = state["tasks"]!.AsArray();
-    if (tasks.All(t => Str(t!, "status") == "committed")) state["status"] = "tasks-done";
+    if (tasks.All(t => Str(t!, "status") == "committed"))
+    {
+        state["status"] = "tasks-done";
+        // One fix round per build (v0.3.0): once the fix tasks are committed, a second review with findings stops.
+        if (tasks.Any(t => t!["fix"]?.GetValue<bool>() == true)) state["fix_round_done"] = true;
+    }
     Save(state);
     Console.WriteLine($"Committed task {taskId}: {msg}");
     var left = tasks.Where(t => Str(t!, "status") != "committed").Select(t => Str(t!, "id")).ToList();
-    Console.WriteLine(left.Count > 0 ? $"Tasks left: {string.Join(", ", left)}" : "All tasks done. Next: Code Evaluation.");
+    Console.WriteLine(left.Count > 0 ? $"Tasks left: {string.Join(", ", left)}"
+        : state["fix_round_done"]?.GetValue<bool>() == true ? "All tasks and fixes done. Next: review the fixes, then factory final-check."
+        : "All tasks done. Next: Code Evaluation.");
 }
 
 void StopCommand(string reason)
 {
     var state = LoadJson(StatePath, "No build in progress.");
     Stop(state, reason);
+}
+
+// A real problem the review of the whole feature found becomes a fix task in this same build (v0.3.0), instead of a
+// stop, a new /spec and a second build with its own full check. One round: findings of a second review stop the build.
+void Fix(string finding)
+{
+    var state = LoadJson(StatePath, "No build in progress.");
+    if (string.IsNullOrWhiteSpace(finding)) Die("fix needs the finding: factory fix \"<finding>\" or factory fix --file <path>.");
+    var tasks = state["tasks"]!.AsArray();
+    var fixes = tasks.Where(t => t!["fix"]?.GetValue<bool>() == true).ToList();
+    var status = Str(state, "status");
+    // More findings may join the round until its first fix task starts.
+    var roundOpen = status == "tasks-done" && state["fix_round_done"]?.GetValue<bool>() != true
+        || status == "building" && fixes.Count > 0 && fixes.All(t => t!["red"] == null && t!["attempts"]!.GetValue<int>() == 0)
+           && tasks.Where(t => t!["fix"]?.GetValue<bool>() != true).All(t => Str(t!, "status") == "committed");
+    if (state["fix_round_done"]?.GetValue<bool>() == true)
+        Die("this build already had its fix round. A second review that still finds problems stops the build: factory stop \"<reason>\".", 2);
+    if (!roundOpen) Die($"feature is {status}; fix runs after every task is committed and the review of the whole feature found problems.");
+    if (fixes.Count >= MaxFixTasks)
+        Die($"{fixes.Count} fix tasks already: this many findings mean the plan was wrong. Stop the build: factory stop \"<reason>\".", 2);
+    var id = $"F{fixes.Count + 1}";
+    var name = finding.Replace("\r", "").Split('\n')[0].Trim();
+    if (name.Length > 80) name = name[..77] + "...";
+    tasks.Add(new JsonObject
+    {
+        ["id"] = id,
+        ["name"] = name,
+        ["status"] = "pending",
+        ["attempts"] = 0,
+        ["started"] = null,
+        ["ended"] = null,
+        ["fix"] = true,
+        ["finding"] = finding.Trim(),
+    });
+    state["status"] = "building";
+    state["final_check"] = null;
+    Save(state);
+    Console.WriteLine($"Fix task {id} added: {name}");
+    Console.WriteLine($"Build it like any task: factory route {id}, a new implementer (red, check), then factory commit {id}. After the fixes, review again, then factory final-check.");
+}
+
+// Where the finished design is and how old it is, and the places to look for existing solutions (v0.3.0).
+// /spec runs this before planning, so the design agent reads the right file and the plan can name its date.
+void DesignCommand()
+{
+    var config = LoadJson(ConfigPath, "Run /onboard first.");
+    var path = Str(config, "design");
+    if (path == "") Console.WriteLine("design: not set. Add \"design\": \"<path to the finished design>\" to .factory/config.json when the project has one.");
+    else if (!File.Exists(path)) Console.WriteLine($"design: {path} NOT FOUND. Fix the path in .factory/config.json before planning screens.");
+    else Console.WriteLine($"design: {path} (changed {File.GetLastWriteTime(path):yyyy-MM-dd HH:mm})");
+    var refs = (config["references"] as JsonArray)?.Select(r => r?.GetValue<string>() ?? "").Where(r => r != "").ToList() ?? new List<string>();
+    Console.WriteLine(refs.Count == 0 ? "references: none listed (\"references\" in .factory/config.json)" : "references:\n  " + string.Join("\n  ", refs));
+    var libs = LibraryNames();
+    if (libs.Count > 0) Console.WriteLine("libraries: " + string.Join(", ", libs.Select(l => $"{l.Name} {l.Version}".Trim())));
+    if (File.Exists("docs/libraries.md")) Console.WriteLine("library notes: docs/libraries.md (read it before searching the web)");
+}
+
+// The design file as the build starts: its date and hash, and whether it is newer than the dates the plan's Design
+// lines name (the plan was then written from an older design).
+JsonNode? DesignInfo(JsonNode config, string planText)
+{
+    var path = Str(config, "design");
+    if (path == "" || !File.Exists(path)) return null;
+    var modified = File.GetLastWriteTime(path);
+    var dates = Regex.Matches(planText, @"^\s*-?\s*(?:\*\*Design:\*\*|Design:).*$", RegexOptions.Multiline | RegexOptions.IgnoreCase)
+        .SelectMany(m => Regex.Matches(m.Value, @"\b(\d{4}-\d{2}-\d{2})\b").Select(d => d.Groups[1].Value))
+        .Select(d => DateTime.TryParse(d, out var x) ? x : (DateTime?)null).Where(d => d != null).Select(d => d!.Value).ToList();
+    return new JsonObject
+    {
+        ["path"] = path,
+        ["modified"] = modified.ToString("yyyy-MM-dd"),
+        ["hash"] = FileHash(path),
+        ["plan_date"] = dates.Count > 0 ? dates.Max().ToString("yyyy-MM-dd") : null,
+        ["stale"] = dates.Count > 0 && modified.Date > dates.Max().Date,
+    };
+}
+
+// The packages the repo's own (non-test) projects use, with versions: the libraries the reuse agent looks up.
+List<(string Name, string Version)> LibraryNames()
+{
+    var list = new List<(string, string)>();
+    foreach (var f in Git("ls-files", "*.csproj", "Directory.Packages.props", "package.json").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+    {
+        var file = f.Trim();
+        if (Regex.IsMatch(file, "test", RegexOptions.IgnoreCase) || !File.Exists(file)) continue;
+        var text = File.ReadAllText(file);
+        foreach (Match m in Regex.Matches(text, @"<Package(?:Reference|Version)\s+(?:Include|Update)=""([^""]+)""(?:\s+Version=""([^""]*)"")?"))
+            list.Add((m.Groups[1].Value, m.Groups[2].Value));
+    }
+    return list.GroupBy(l => l.Item1, StringComparer.OrdinalIgnoreCase).Select(g => g.OrderByDescending(x => x.Item2.Length).First())
+        .Where(l => !Regex.IsMatch(l.Item1, @"^(Microsoft\.(NET\.Test|CodeAnalysis|SourceLink)|coverlet|xunit|NUnit|MSTest|Moq|NSubstitute|FluentAssertions|StyleCop)", RegexOptions.IgnoreCase))
+        .OrderBy(l => l.Item1).ToList();
+}
+
+// Warning signs the retro asks about (v0.3.0). Reinvention: a task that needed retries (or a review fix) while
+// working with a library, so maybe the library already did it. Design-gap: the design changed after the plan or
+// during the build, or the review found problems with what the screen shows.
+List<(string Kind, string Text)> WarningSigns(JsonNode state, JsonNode config)
+{
+    var signs = new List<(string, string)>();
+    var tasks = state["tasks"]!.AsArray().Select(t => t!).ToList();
+    var libs = LibraryNames().Select(l => l.Name).ToList();
+    // "SIPSorceryMedia.Abstractions" is also found as "SIPSorceryMedia" and "SIPSorcery"-style first words.
+    var names = libs.SelectMany(l => new[] { l, l.Split('.')[0] }).Where(n => n.Length >= 4)
+        .Where(n => !Regex.IsMatch(n, @"^(Microsoft|System|Newtonsoft|Serilog)$", RegexOptions.IgnoreCase))
+        .Distinct(StringComparer.OrdinalIgnoreCase).OrderByDescending(n => n.Length).ToList();
+    foreach (var t in tasks)
+    {
+        var fix = t["fix"]?.GetValue<bool>() == true;
+        var tries = t["attempts"]!.GetValue<int>();
+        if (tries < 2 && !fix) continue;
+        var text = new StringBuilder(fix ? Str(t, "finding") : TaskText(state, Str(t, "id")));
+        foreach (var r in t["review_log"]?.AsArray() ?? new JsonArray()) text.AppendLine(Str(r!, "findings"));
+        foreach (var c in t["check_log"]?.AsArray() ?? new JsonArray())
+            foreach (var p in c!["problems"]?.AsArray() ?? new JsonArray()) text.AppendLine(p!.GetValue<string>());
+        var files = Regex.Matches(Regex.Match(TaskText(state, Str(t, "id")), @"\*\*Files:\*\*(.*)").Groups[1].Value, @"`([^`]+)`")
+            .Select(m => m.Groups[1].Value).Where(File.Exists).ToList();
+        foreach (var f in files) text.AppendLine(File.ReadAllText(f));
+        var hit = names.FirstOrDefault(n => Regex.IsMatch(text.ToString(), $@"\b{Regex.Escape(n)}\b", RegexOptions.IgnoreCase));
+        if (hit == null) continue;
+        var reuse = TaskLine(TaskText(state, Str(t, "id")), "Reuse");
+        signs.Add(("reinvention", $"Task {Str(t, "id")} {(fix ? "was a review fix" : $"took {tries} tries")} in code that uses {hit}" +
+            $"{(reuse != null && !fix ? $" (its Reuse line: \"{reuse}\")" : "")}. Did we write something {hit} already does? Check its docs; if yes, add the right call to docs/libraries.md."));
+    }
+    var design = state["design"];
+    var path = Str(config, "design");
+    if (design != null && design["stale"]?.GetValue<bool>() == true)
+        signs.Add(("design-gap", $"The plan's Design lines name {Str(design, "plan_date")}, but the design file {Str(design, "path")} changed on {Str(design, "modified")}. Was this built from an old design?"));
+    if (design != null && path != "" && File.Exists(path) && FileHash(path) != Str(design, "hash"))
+        signs.Add(("design-gap", $"The design file {path} changed during the build (now {File.GetLastWriteTime(path):yyyy-MM-dd}). Do the screens still match it?"));
+    if (path != "")
+    {
+        var findings = tasks.SelectMany(t => (t["review_log"]?.AsArray() ?? new JsonArray()).Select(r => Str(r!, "findings")))
+            .Concat(tasks.Where(t => t["fix"]?.GetValue<bool>() == true).Select(t => Str(t, "finding")))
+            .Count(f => Regex.IsMatch(f, @"\b(design|icons?|colou?rs?|layout|fonts?|spacing|label|wording|words|text on|button text|screen|mock-?up|pixel|align\w*)\b", RegexOptions.IgnoreCase));
+        if (findings > 0)
+            signs.Add(("design-gap", $"{findings} review finding(s) were about what the screen shows. Did the plan's Design lines name the right design, and did the implementer read it?"));
+    }
+    return signs;
 }
 
 void Finish()
@@ -600,6 +760,11 @@ void Finish()
     var committed = tasks.Where(t => Str(t, "status") == "committed").ToList();
     // Tasks a stopped build never reached have 0 attempts: leave them out, or they pull every rate down.
     var tried = tasks.Where(t => t["attempts"]!.GetValue<int>() > 0).ToList();
+    // v0.3.0: what the plan reused and followed, the review fix round, and the warning signs the retro asks about.
+    var signs = WarningSigns(state, config);
+    var planTasks = tasks.Where(t => t["fix"]?.GetValue<bool>() != true).Select(t => TaskText(state, Str(t, "id"))).ToList();
+    var reuseNamed = planTasks.Count(t => TaskLine(t, "Reuse") is { Length: > 0 } r && !Regex.IsMatch(r, @"^(build new|none|n/?a)\b", RegexOptions.IgnoreCase));
+    var designTasks = planTasks.Count(t => TaskLine(t, "Design") is { Length: > 0 } d && !Regex.IsMatch(d, @"^n/?a\b", RegexOptions.IgnoreCase));
     var taskMinutes = committed.Where(t => t["started"] != null && t["ended"] != null)
         .Select(t => (DateTimeOffset.Parse(Str(t, "ended")) - DateTimeOffset.Parse(Str(t, "started"))).TotalMinutes).ToList();
 
@@ -654,6 +819,11 @@ void Finish()
         // Per model and effort (v0.1.28): tries on each setting, and the first-pass rate of tasks that started on it.
         ["attempts_by_setting"] = BySetting(tried, t => (t["routes"] as JsonObject)?.Where(r => int.Parse(r.Key) <= t["attempts"]!.GetValue<int>()).Select(r => r.Value?.GetValue<string>() ?? "") ?? Enumerable.Empty<string>(), null),
         ["first_pass_rate_by_setting"] = BySetting(tried, t => new[] { (t["routes"] as JsonObject)?["1"]?.GetValue<string>() ?? "" }, t => Str(t, "status") == "committed" && t["attempts"]!.GetValue<int>() == 1),
+        ["review_fix_tasks"] = tasks.Count(t => t["fix"]?.GetValue<bool>() == true),
+        ["reuse_named"] = reuseNamed,
+        ["design_tasks"] = designTasks,
+        ["reinvention_flags"] = signs.Count(x => x.Kind == "reinvention"),
+        ["design_gap_flags"] = signs.Count(x => x.Kind == "design-gap"),
         ["secrets_caught"] = state["secrets_caught"]?.GetValue<int>() ?? 0,
         ["unapproved_deps"] = unapproved.Count,
         ["tokens_total"] = tokensTotal,
@@ -676,7 +846,7 @@ void Finish()
             Console.WriteLine($"Saved the unfinished work in the git stash \"{stash}\". The working folder is clean again.");
         }
     }
-    var retroPath = WriteRetro(state, metrics, status == "stopped", unapproved, docsWarning);
+    var retroPath = WriteRetro(state, metrics, status == "stopped", unapproved, docsWarning, signs);
 
     // PR body: goal, scenarios with ticks, the numbers.
     var goal = Regex.Match(planText, @"^## Goal\s*\n(.*?)(?=^## )", RegexOptions.Multiline | RegexOptions.Singleline).Groups[1].Value.Trim();
@@ -696,6 +866,12 @@ void Finish()
         body.AppendLine().AppendLine($"**Tests changed after red:** task {string.Join(", ", editedTests)}. Check that each change fixed the test, not weakened it.");
     if (Num(metrics["final_repairs"]) > 0)
         body.AppendLine().AppendLine("**Repair:** the full check found new problems once; a repair commit fixed them.");
+    var fixTasks = tasks.Where(t => t["fix"]?.GetValue<bool>() == true).ToList();
+    if (fixTasks.Count > 0)
+    {
+        body.AppendLine().AppendLine($"**Review fixes in this build:** {fixTasks.Count}");
+        foreach (var t in fixTasks) body.AppendLine($"- {Str(t, "id")}: {Str(t, "name")} ({Str(t, "status")})");
+    }
     body.AppendLine().AppendLine("### Code Evaluation").AppendLine().AppendLine("<filled in by /build>");
     File.WriteAllText(PrBodyPath, body.ToString());
 
@@ -1226,12 +1402,12 @@ void TaskBrief(string taskId)
         var m = Regex.Match(text, $@"^##\s+{heading}\b.*?(?=^##\s|\z)", RegexOptions.Multiline | RegexOptions.Singleline | RegexOptions.IgnoreCase);
         return m.Success ? m.Value.TrimEnd() + "\n\n" : "";
     }
-    var task = Regex.Match(text, $@"^###\s*Task\s+{Regex.Escape(taskId)}\s*:.*?(?=^###?\s|\z)", RegexOptions.Multiline | RegexOptions.Singleline);
+    var taskText = TaskText(state, taskId);
     var sb = new StringBuilder();
     sb.AppendLine($"Plan: {Str(state, "plan")} (only the parts task {taskId} needs)").AppendLine();
     foreach (var h in new[] { "Goal", "Glossary", "Scope", "Out of scope", "Differences from existing behaviour", "Design" }) sb.Append(Section(h));
-    sb.AppendLine(task.Value.TrimEnd());
-    if (Regex.IsMatch(task.Value, @"Scenario:\s*End-to-end", RegexOptions.IgnoreCase)) sb.AppendLine().Append(Section("End-to-end check"));
+    sb.AppendLine(taskText.TrimEnd());
+    if (Regex.IsMatch(taskText, @"Scenario:\s*End-to-end", RegexOptions.IgnoreCase)) sb.AppendLine().Append(Section("End-to-end check"));
     var assumptions = Section("Assumptions");
     if (assumptions != "") sb.AppendLine().Append(assumptions);
     Console.WriteLine(sb.ToString().TrimEnd());
@@ -1284,6 +1460,8 @@ void TaskBrief(string taskId)
     // Hardest: threads or media across 2+ projects, or a very wide task (8+ non-test files, like a screen rebuild).
     if (strong.Count > 0 && projects > 1) { level = 3; why.Add("threads or media across projects"); }
     else if (src.Count >= 8) { level = 3; why.Add($"very wide task ({src.Count} files)"); }
+    // A fix task (v0.3.0) is a problem a review found after every task passed: subtle by nature, so it starts large.
+    if (task["fix"]?.GetValue<bool>() == true && level < 2) { level = 2; why.Add("review fix"); }
     var size = new[] { "small", "medium", "large", "hardest" }[level];
     var failed = task["attempts"]!.GetValue<int>();
     var step = Math.Min(2, failed);
@@ -1304,6 +1482,13 @@ void TaskBrief(string taskId)
 
 string TaskText(JsonNode state, string taskId)
 {
+    // A fix task (v0.3.0) is not in the plan: its text is the review finding it was made from.
+    var fix = state["tasks"]!.AsArray().FirstOrDefault(t => Str(t!, "id") == taskId && t!["fix"]?.GetValue<bool>() == true);
+    if (fix != null)
+        return $"### Task {taskId}: {Str(fix, "name")}\n" +
+            "- **Fix for a review finding of the whole feature.** Fix only this problem, in the code the earlier tasks wrote.\n" +
+            $"- **Finding:**\n  {Str(fix, "finding").Replace("\n", "\n  ")}\n" +
+            "- **Done when:** a test that reproduces the finding fails first (red), then passes, and the earlier tasks' tests still pass.\n";
     var text = File.ReadAllText(Str(state, "plan"));
     return Regex.Match(text, $@"^###\s*Task\s+{Regex.Escape(taskId)}\s*:.*?(?=^###?\s|\z)", RegexOptions.Multiline | RegexOptions.Singleline).Value;
 }
@@ -1562,7 +1747,7 @@ List<string> UndecidedRetros() =>
         .Select(f => Path.GetFileNameWithoutExtension(f)).ToList();
 
 // Writes the retro: the facts of this build, for the /retro conversation and the start gate.
-string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string> unapproved, string? docsWarning)
+string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string> unapproved, string? docsWarning, List<(string Kind, string Text)>? signs = null)
 {
     Directory.CreateDirectory(RetroDir);
     var feature = Str(state, "feature");
@@ -1594,10 +1779,21 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
             md.AppendLine($"- Task {Str(t, "id")}: {total:0} min, {inChecks:0} in checks, longest gap {gap:0} min. Likely {why}.");
         }
     }
+    // v0.3.0: questions /retro asks first, with the evidence; a yes is decided as reinvention or design-gap.
+    if (signs != null && signs.Count > 0)
+    {
+        md.AppendLine().AppendLine("## Warning signs").AppendLine();
+        foreach (var (kind, text) in signs) md.AppendLine($"- {kind}: {text}");
+    }
     md.AppendLine().AppendLine("## Evidence").AppendLine();
     var evidence = 0;
     foreach (var t in tasks)
     {
+        if (t["fix"]?.GetValue<bool>() == true)
+        {
+            md.AppendLine($"- Review of the whole feature found: {Str(t, "finding").Replace("\n", " ")} (fixed in task {Str(t, "id")}: {Str(t, "status")}). Which task or plan line should have caught it?");
+            evidence++;
+        }
         foreach (var r in t["review_log"]?.AsArray() ?? new JsonArray())
         {
             md.AppendLine($"- Task {Str(t, "id")} review failed (attempt {r!["attempt"]}): {Str(r, "findings")}");
@@ -1635,7 +1831,7 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
         foreach (var n in notes) md.AppendLine("- " + n.Replace("\r", "").Replace("\n", "\n  "));
     }
     md.AppendLine().AppendLine("## Buckets").AppendLine();
-    md.AppendLine("<one line per problem: spec-gap | context-gap | model-slip, and why (filled in with /retro)>");
+    md.AppendLine("<one line per problem: spec-gap | context-gap | model-slip | design-gap | reinvention, and why (filled in with /retro)>");
     md.AppendLine().AppendLine("## Decision:");
     var path = Path.Combine(RetroDir, feature + ".md");
     File.WriteAllText(path, md.ToString());
@@ -1643,7 +1839,7 @@ string WriteRetro(JsonNode state, JsonObject metrics, bool stopped, List<string>
 }
 
 // Checks on the approved plan that catch the gaps which cost attempts later (ADR-016). Plain text rules, no AI.
-List<string> PlanProblems(string text)
+List<string> PlanProblems(string text, JsonNode? config = null)
 {
     var problems = new List<string>();
     var lines = text.Replace("\r\n", "\n").Split('\n');
@@ -1711,7 +1907,44 @@ List<string> PlanProblems(string text)
     }
     foreach (var p in missing)
         problems.Add($"The plan mentions {p}, which does not exist. Create it, add it to a task's Files line, or mark the line (new).");
+
+    // 5. Look before building (v0.3.0): with "references" or "design" in config, every task says what it reuses
+    // (a library feature, with its docs link, or "build new because ...") and, with "design", which design it follows.
+    if (config != null)
+    {
+        var wantReuse = config["references"] != null || config["design"] != null;
+        var wantDesign = Str(config, "design") != "";
+        foreach (var (id, section) in sections)
+        {
+            var reuse = TaskLine(section, "Reuse");
+            if (wantReuse && (reuse == null || reuse == "" || reuse.StartsWith("<")))
+                problems.Add($"Task {id} has no \"**Reuse:**\" line. Write what it reuses (for example a library call and its docs link), or \"build new because <reason>\".");
+            if (!wantDesign) continue;
+            var design = TaskLine(section, "Design");
+            if (design == null || design == "" || design.StartsWith("<"))
+                problems.Add($"Task {id} has no \"**Design:**\" line. Name the design file and its date, or write \"n/a (<reason>)\" for a task with no screen.");
+            else if (Regex.IsMatch(design, @"^n/?a\b", RegexOptions.IgnoreCase) && UiFiles(section).Count > 0)
+                problems.Add($"Task {id} changes screen files ({string.Join(", ", UiFiles(section).Take(3))}) but its Design line is n/a. Name the part of the design it follows.");
+            else if (Regex.IsMatch(design, @"^n/?a\s*$", RegexOptions.IgnoreCase))
+                problems.Add($"Task {id}: \"Design: n/a\" needs a reason, for example \"n/a (no screen)\".");
+        }
+    }
     return problems;
+}
+
+// The text after "**Name:**" (or "Name:" at the start of a list line) in a task, or null when the task has none.
+string? TaskLine(string section, string name)
+{
+    var m = Regex.Match(section, $@"^\s*-?\s*(?:\*\*{name}:\*\*|{name}:)[ \t]*(.*)$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+    return m.Success ? m.Groups[1].Value.Trim() : null;
+}
+
+// Screen files a task names in its Files line: views, markup and styles.
+List<string> UiFiles(string section)
+{
+    var files = Regex.Match(section, @"\*\*Files:\*\*(.*)").Groups[1].Value;
+    return Regex.Matches(files, @"`([^`]+)`").Select(m => m.Groups[1].Value)
+        .Where(f => Regex.IsMatch(f, @"\.(axaml|xaml|razor|cshtml|html|css|scss|tsx|jsx|vue|svelte)$", RegexOptions.IgnoreCase)).ToList();
 }
 
 // A task that parses, masks or checks text gets an exact input -> output table: a few loose scenarios let
@@ -1830,7 +2063,7 @@ string? Option(string name)
 
 void Usage()
 {
-    Console.Error.WriteLine("usage: factory start <plan> | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | final-check | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html]");
+    Console.Error.WriteLine("usage: factory start <plan> | fix \"finding\" | fix --file <path> | design | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | final-check | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html]");
     Environment.Exit(1);
 }
 

@@ -8,13 +8,19 @@ disable-model-invocation: true
 
 Ten minutes after each `/build`, usually while the user reviews the merge request. The referee wrote the facts; you help the user keep the repo's context true and turn the facts into **one** change. The next `factory start` refuses until the decision is recorded, so this step can't be skipped.
 
-**Only this repo's context changes here:** the spec habits, the root `CLAUDE.md`, `.claude/rules/`, and `CLAUDE.md` files inside folders. Never suggest a change to the methodology plugin (the referee, hooks, skills or agents). If something looks like a plugin problem, tell the user in one line and move on; it is not a retro decision.
+**Only this repo's context changes here:** the spec habits, the root `CLAUDE.md`, `.claude/rules/`, `CLAUDE.md` files inside folders, `docs/libraries.md` and the `design` and `references` lines of `.factory/config.json`. Never suggest a change to the methodology plugin (the referee, hooks, skills or agents). If something looks like a plugin problem, tell the user in one line and move on; it is not a retro decision.
 
 The referee is `dotnet run "${CLAUDE_PLUGIN_ROOT}/scripts/factory.cs" -- <command>`, written below as `factory <command>`.
 
 ## 1. Read the retro
 - `git rev-parse --git-common-dir` gives the shared git folder. The retro is in `<that folder>/factory/retros/<feature>.md` (the newest one with an empty `## Decision:` line).
 - Read it and the plan it names. Read code only if a finding can't be understood without it.
+
+## 1b. Warning signs first
+If the retro has a `## Warning signs` section, ask about each sign before anything else, one at a time, with its evidence:
+- **reinvention** ("Task 2 took 3 tries in code that uses SIPSorcery. Did we write something SIPSorcery already does?"): look it up in the library's official docs for the version in use (or ask the `reuse-scout` agent). If the library does it, the answer is yes: the change is a line in `docs/libraries.md`, `<library> <version>: <job> -> <call> (<docs link>)`, so the next /spec uses the call instead of new code. Mention that the code written for it may be replaced by a follow-up spec.
+- **design-gap** ("The plan used the 3 Dec design, the file changed on 10 Dec. Built from an old design?"): check `factory design`. If yes, the change is the `design` path in `.factory/config.json` (or a note to rerun /spec for the screens), so the next plan names the current design.
+A "no" from the user means nothing changes for that sign. A "yes" goes into step 3 with its bucket.
 
 ## 2. Context sync (after a finished build; skip after a stop)
 The aim: the next session knows where things are and which rules apply **without searching the code**.
@@ -36,17 +42,19 @@ The aim: the next session knows where things are and which rules apply **without
 List every problem from the Evidence section, one line each, with the bucket you suggest and why:
 - **spec-gap:** the plan didn't say something it needed to (an edge case, an order of steps, a term, a doc to update). The fix is a spec habit written into the repo's context, for example a line in `.claude/rules/specs.md`: "plans that touch SIP list the re-register case". First check whether it fits one of the 7 gap-checklist cases in `/spec` (interrupted, two at once, slow or down, old data, session ends, who else uses it, typed input): if it does, the fix is a better example for that case, not a new narrow rule.
 - **context-gap:** the root `CLAUDE.md`, `.claude/rules` or a folder `CLAUDE.md` is wrong, out of date, or missing a fact the implementer had to search for or got wrong.
+- **design-gap:** the screen was built from an old, wrong or unread design. The fix: the `design` path or date, or a Design line habit in `.claude/rules/specs.md`.
+- **reinvention:** code was written for something a library we use, or a reference project, already does. The fix: a line in `docs/libraries.md` with the call and its docs link, or a `references` entry in `.factory/config.json`.
 - **model-slip:** the context was clear and was ignored. Move the rule closer to where it is needed (a folder `CLAUDE.md` or a path-scoped rule), or make it shorter and more concrete. Never just repeat it louder.
 
 Ask the user to confirm or change the buckets, one question at a time.
 
 ## 4. Pick ONE change
 - Suggest the single context change that would have prevented the most attempts or the stop. It is often one of the proposals from step 2.
-- Name the number it should move, from the retro's metrics (for example `first_pass_rate`, `attempts_per_task`, `review_findings`, `needs_you`).
+- Name the number it should move, from the retro's metrics (for example `first_pass_rate`, `attempts_per_task`, `review_findings`, `needs_you`, `review_fix_tasks`, `reinvention_flags`, `design_gap_flags`).
 - The user decides. If nothing is worth changing (for example, a clean first-try build), that's a valid decision too.
 
 ## 5. Record it
-- `factory decide --bucket <spec-gap|context-gap|model-slip> --change "<the change in one line>" --metric <number>`
+- `factory decide --bucket <spec-gap|context-gap|model-slip|design-gap|reinvention> --change "<the change in one line>" --metric <number>`
 - or `factory decide --none "<why nothing changes>"`
 - Fill in the retro's `## Buckets` section with the lines from step 3.
 - `factory report` later shows whether the number moved (`factory report --html` opens the same numbers as charts across builds). If it got worse after a few builds, the next retro reverts or replaces the change.

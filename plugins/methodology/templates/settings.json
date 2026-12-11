@@ -2,6 +2,15 @@
   "permissions": {
     "defaultMode": "acceptEdits",
     "allow": [
+      "WebSearch",
+      "WebFetch(domain:learn.microsoft.com)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:www.nuget.org)",
+      "WebFetch(domain:nuget.org)",
+      "WebFetch(domain:docs.avaloniaui.net)",
+      "WebFetch(domain:sipsorcery-org.github.io)",
+      "WebFetch(domain:developers.deepgram.com)",
       "Bash(git push -u origin feat/*)",
       "Bash(git push origin feat/*)",
       "Bash(dotnet run *)",

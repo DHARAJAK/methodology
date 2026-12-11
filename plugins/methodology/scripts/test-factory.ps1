@@ -579,6 +579,68 @@ ExpectOutput "finish on a stopped build says it skips the full check" @('finish'
 Expect "finish on a stopped build does not run the check" (Test-Path check-ran.txt) $false
 Pop-Location
 
+# Look before building and fix in the same build (v0.3.0): with "design" or "references" in config, every task needs a
+# Reuse line (and a Design line); review findings become fix tasks F1, F2 in one round; the retro flags warning signs.
+$dir5 = Join-Path ([IO.Path]::GetTempPath()) ("factory-look-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory $dir5 | Out-Null
+Push-Location $dir5
+git init -q -b main
+git config user.email test@example.com
+git config user.name test
+New-Item -ItemType Directory .factory, specs, src/App | Out-Null
+Copy-Item $fc .factory/factory.cs
+Set-Content .factory/config.json '{"check": "git --version", "claude_md_check": false, "design": "design.html", "references": ["../dialsoft"]}' -Encoding ascii
+Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt`n.factory/pr-body.md" -Encoding ascii
+Set-Content design.html '<div class="call-panel"><button style="color:green">Answer</button></div>' -Encoding ascii
+Set-Content src/App/App.csproj '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="SIPSorcery" Version="8.0.23" /></ItemGroup></Project>' -Encoding ascii
+$look = "Status: Approved 2026-12-11`n## Glossary`n| Term | Meaning |`n|---|---|`n| Hold | the call waits |`n## Differences from existing behaviour`nnone`n## Tasks"
+Set-Content specs/010-nolines.md "# Plan: nolines`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+Set-Content specs/011-na.md "# Plan: na`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```n**Reuse:** build new because test`n**Design:** n/a (no screen)`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+Set-Content specs/012-hold.md "# Plan: hold`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```n**Reuse:** SIPSorcery ``SIPUserAgent.Hold()`` (https://sipsorcery-org.github.io)`n**Design:** design.html, call panel (2020-01-01)`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+git add -A; git commit -qm init
+Expect "a plan without Reuse and Design lines is refused" (F start specs/010-nolines.md) 1
+ExpectOutput "it asks for the Reuse line" @('start', 'specs/010-nolines.md') 'Task 1 has no "\*\*Reuse:\*\*" line'
+ExpectOutput "it asks for the Design line" @('start', 'specs/010-nolines.md') 'Task 1 has no "\*\*Design:\*\*" line'
+ExpectOutput "a screen task cannot be Design n/a" @('start', 'specs/011-na.md') 'changes screen files'
+ExpectOutput "design prints the design file" @('design') 'design: design\.html'
+ExpectOutput "design lists the libraries with versions" @('design') 'SIPSorcery 8\.0\.23'
+$startOut = & dotnet run .factory/factory.cs -- start specs/012-hold.md 2>&1 | Out-String
+Expect "a plan with Reuse and Design lines starts" $LASTEXITCODE 0
+Expect "start warns when the design is newer than the plan's Design lines" ($startOut -match 'changed on') $true
+F red 1 --test (Green 1) | Out-Null
+Pass 1
+Expect "task 1 passes" (F check 1) 0
+Expect "task 1 commits" (F commit 1) 0
+Expect "a review finding becomes a fix task" (F fix "Hold does not use the SIPSorcery hold; the Answer icon colour differs from the design") 0
+Expect "the build is building again" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).status) 'building'
+Expect "a second finding joins the round before it starts" (F fix "second finding") 0
+ExpectOutput "the fix task brief carries the finding" @('task', 'F1') 'Finding:'
+ExpectOutput "a fix task starts large (Opus high)" @('route', 'F1') 'model: opus\s+effort: high'
+F red F1 --test (Green F1) | Out-Null
+Expect "once a fix has started, no more findings join" (F fix "late finding") 1
+Pass F1
+Expect "fix F1 passes" (F check F1) 0
+Expect "fix F1 commits" (F commit F1) 0
+F red F2 --test (Green F2) | Out-Null
+Pass F2
+Expect "fix F2 passes" (F check F2) 0
+Expect "fix F2 commits" (F commit F2) 0
+Expect "a second fix round stops the build" (F fix "still broken") 2
+Expect "final-check after the fixes" (F final-check) 0
+Expect "finish" (F finish) 0
+$m5 = Get-Content .factory/metrics.jsonl | Select-Object -Last 1 | ConvertFrom-Json
+Expect "metrics count the review fix tasks" $m5.review_fix_tasks 2
+Expect "metrics count the tasks with a library in Reuse" $m5.reuse_named 1
+Expect "metrics count the tasks with a Design line" $m5.design_tasks 1
+Expect "the retro flags possible reinvention" ($m5.reinvention_flags -ge 1) $true
+Expect "the retro flags a design gap" ($m5.design_gap_flags -ge 1) $true
+$retro5 = Get-Content (Join-Path (git rev-parse --git-common-dir) 'factory/retros/012-hold.md') -Raw
+Expect "the retro has warning signs" ($retro5 -match '## Warning signs') $true
+Expect "the retro names the library" ($retro5 -match 'reinvention: .*SIPSorcery') $true
+Expect "the merge request lists the review fixes" ((Get-Content .factory/pr-body.md -Raw) -match 'Review fixes in this build:\*\* 2') $true
+Expect "reinvention is a retro bucket" (F decide --bucket reinvention --change "docs/libraries.md: hold uses SIPUserAgent.Hold()" --metric reinvention_flags) 0
+Pop-Location
+
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
 else { Write-Host "`n$bad check(s) failed. Test repo left at $dir; send me the output." -ForegroundColor Red }
 
