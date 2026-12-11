@@ -16,7 +16,7 @@ If the idea is a tiny change, a single bug, or a medium change with an obvious a
 
 ## 1. Idea
 - Restate the idea in 2-3 lines and ask the user to confirm.
-- **Look before you plan: three read-only agents at the same time** (one message with three Agent calls), so your questions are informed, the plan respects existing decisions, and nothing is built that already exists:
+- **Look before you plan: three read-only agents at the same time** (one message with three Agent calls, each in the **background** with `run_in_background`; wait for all three before asking the user anything), so your questions are informed, the plan respects existing decisions, and nothing is built that already exists:
   1. **Code:** the Explore subagent reads the relevant code, `CLAUDE.md` and `<adrs>/`.
   2. **Reuse:** the `reuse-scout` agent of this plugin, with the idea, the output of `factory design` (libraries with versions, reference projects) and `docs/libraries.md` if it exists. It answers, with docs links: does a library we already use, or a reference project, already do this, and what is the recommended way to write it?
   3. **Design** (only when `factory design` shows a design file and the idea touches a screen): the `design-checker` agent of this plugin, with the idea and the design file path. It lists what the screen must show (layout, words, colours, icons, states) as checks you can turn into Given/When/Then.
@@ -65,7 +65,7 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 - The end-to-end check belongs to a task: write it again in that task as `Scenario: End-to-end: ...`, so it gets a test. `/build` refuses a plan whose end-to-end check no task owns (unless the section says `none (<reason>)`).
 
 ## 4. Approve
-- Before approval, launch a **fresh edge-case reviewer** (a general-purpose subagent, read-only) with only the plan text and the repo: "Find cases in the gap checklist that are wrong or missing for this codebase." Add a Tricky scenario for each real one, or ask the user about it.
+- Before approval, launch a **fresh edge-case reviewer** (a general-purpose subagent, read-only, in the foreground) with only the plan text and the repo: "Find cases in the gap checklist that are wrong or missing for this codebase." Add a Tricky scenario for each real one, or ask the user about it.
 - Check the approval checklist at the end of the template yourself. Show the user the plan with the checklist result in ONE message: "All items pass" or the numbers that fail and why. The user approves, or replies with what to change. Do not walk through the items one by one.
 - If anything fails, or the user says "not yet", go back to step 2 for the missing part. The user can also edit the plan directly (Ctrl+G).
 - Continue only when the user clearly says the plan is approved.

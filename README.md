@@ -25,6 +25,10 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.3.1: same agent mode every time
+
+The implementer and the `/spec` edge-case reviewer always run in the foreground. Only the whole-feature review in `/build` and the three look-first agents in `/spec` run in the background, because Claude has other work to do while they run. Before this, Claude picked each time.
+
 ## v0.3.0: look before building, fix in the same build
 Fewer builds per feature: most of the time went into second and third builds that only fixed the first.
 - **`/spec` looks before it plans:** three read-only agents at once: the code search, a **`reuse-scout`** (reads the libraries and versions from the `.csproj` files, searches their official docs, examples and source, and the reference projects in `"references"`), and, for screens, a **`design-checker`** (reads the finished design file in `"design"` and lists what the screen must show). `factory design` prints the design file and its date, the references and the libraries. What the reuse agent learns goes into `docs/libraries.md`, which the next spec reads first.
