@@ -25,6 +25,15 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.3.0: look before building, fix in the same build
+Fewer builds per feature: most of the time went into second and third builds that only fixed the first.
+- **`/spec` looks before it plans:** three read-only agents at once: the code search, a **`reuse-scout`** (reads the libraries and versions from the `.csproj` files, searches their official docs, examples and source, and the reference projects in `"references"`), and, for screens, a **`design-checker`** (reads the finished design file in `"design"` and lists what the screen must show). `factory design` prints the design file and its date, the references and the libraries. What the reuse agent learns goes into `docs/libraries.md`, which the next spec reads first.
+- **Every task says what it reuses and which design it follows:** with `"design"` or `"references"` in `.factory/config.json`, `factory start` refuses a task without a `**Reuse:**` line (a library call with its docs link, or "build new because ..."), and with `"design"`, without a `**Design:**` line (a task that changes screen files can't be `n/a`). Start warns when the design file is newer than the dates the plan's Design lines name.
+- **Review first, fix in the same build, then one full check:** `/build` runs the review of the whole feature before the full check. `factory fix "<finding>"` turns each real finding into a fix task (`F1`, `F2`, ..., at most 5, starting on Opus high), built like any task. One round: a second review that still finds problems stops the build. The full check runs once, after the fixes.
+- **Retro warning signs:** `finish` writes `## Warning signs` into the retro: **reinvention** (a task that took retries, or a review fix, in code that uses one of the project's libraries) and **design-gap** (the design changed after the plan or during the build, or review findings about the screen). `/retro` asks about each; new buckets `design-gap` and `reinvention`.
+- **New metrics:** `review_fix_tasks`, `reuse_named`, `design_tasks`, `reinvention_flags`, `design_gap_flags`.
+- **Settings:** web search and reading common docs sites (Microsoft Learn, GitHub, NuGet, Avalonia, SIPSorcery, Deepgram) are allowed, so the reuse agent runs without prompts. Re-merge the template into the repo's `.claude/settings.json` after updating.
+
 ## v0.2.0: lean loop
 Same flow (spec, spec review, edge cases, test-first tasks, retro gate), less machinery, and every attempt still tests the whole feature so far.
 - **Each attempt runs only tests:** the command `red` saw fail (always the same one, so red and green prove the same tests) and then the test commands of the tasks already committed in this build. A task that breaks an earlier one fails its own attempt. The full check runs once, at the end. `"check_each_task": true` brings back a full check per attempt; `"feature_tests": false` turns off the re-run of earlier tests.
@@ -40,11 +49,13 @@ Same flow (spec, spec review, edge cases, test-first tasks, retro gate), less ma
 |---|---|
 | `plugins/methodology/skills/onboard` | `/onboard`: check command, baseline, safety rules, secrets scan |
 | `plugins/methodology/skills/spec` | `/spec`: interview, glossary, plan with Given/When/Then, approval checklist |
-| `plugins/methodology/skills/build` | `/build`: one fresh subagent per task, referee, optional per-task project review, the review and the full check side by side, one repair try, PR; one uninterrupted run |
+| `plugins/methodology/skills/build` | `/build`: one fresh subagent per task, referee, optional per-task project review, review of the whole feature first, review findings fixed in the same build, then one full check with one repair try, PR; one uninterrupted run |
 | `plugins/methodology/skills/retro` | `/retro`: context sync (CLAUDE.md, rules, folder CLAUDE.md), sort what went wrong into a bucket, pick ONE context change, record it with `factory decide`; then accept or reject the waiting context proposals |
 | `plugins/methodology/skills/wrap-up` | `/wrap-up`: at the end of a session, propose up to 3 changes to CLAUDE.md, rules or docs, each with evidence (`/build` does this itself) |
 | `plugins/methodology/agents/implementer.md` | Builds one task, test first (proves the test fails with `factory red`) |
-| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, final-check, finish (writes the retro), open-pr, decide, report |
+| `plugins/methodology/agents/reuse-scout.md` | Read-only, for `/spec`: does a library we use or a reference project already do this, and how (official docs for the version in use) |
+| `plugins/methodology/agents/design-checker.md` | Read-only, for `/spec`: what the finished design says a screen must show |
+| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, fix, design, final-check, finish (writes the retro), open-pr, decide, report |
 | `plugins/methodology/scripts/hooks.cs` | Lock the plan, no raw commit, no finishing with open tasks, Windows notification when a build ends or Claude waits |
 | `plugins/methodology/hooks/hooks.json` | When each hook runs (only in onboarded repos) |
 | `plugins/methodology/templates/` | Safety settings and pre-commit hook that `/onboard` copies into a repo |

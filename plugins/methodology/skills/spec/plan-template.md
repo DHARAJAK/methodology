@@ -25,6 +25,8 @@ Spec number: <NNN>
 ## Tasks
 ### Task 1: <name>
 - **Files:** `<path>`, `<path>`
+- **Reuse:** <library call or reference code it uses, with the docs link; or "build new because <reason>">
+- **Design:** <design file, the part of it, and its date; or "n/a (<reason>)" for a task with no screen. Only when config has "design">
 - **Done when:**
   ```
   Scenario: <short name>
@@ -87,4 +89,5 @@ Every row answered, or `n/a (reason)`. Each row that applies names the task whos
 - [ ] If behaviour or structure changes (a new project, folder or package), a task updates `CLAUDE.md` and the docs that describe it. `factory finish` refuses a new project, folder or package that CLAUDE.md doesn't mention.
 - [ ] There is one end-to-end check, and a task owns it (`Scenario: End-to-end:`).
 - [ ] Every task that parses, masks or validates text has an input → output table of at least 5 exact rows, from the adversarial pass.
+- [ ] Every task has a Reuse line (a library call with its docs link, or "build new because ..."), and, when the project has a design file, a Design line naming its part and date.
 - [ ] Optional: the customer has read the scenarios.
