@@ -1,3 +1,4 @@
+#:property TargetFramework=net10.0
 #:property TreatWarningsAsErrors=false
 // Claude Code hooks for the methodology (ADR-006, ADR-010).
 // Claude Code runs these automatically; Claude cannot skip them.

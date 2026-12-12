@@ -1,3 +1,4 @@
+#:property TargetFramework=net10.0
 #:property TreatWarningsAsErrors=false
 // The factory script: the referee for /build (ADR-006).
 //
