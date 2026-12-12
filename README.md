@@ -25,6 +25,10 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.3.3: .NET 10 pinned
+
+`hooks.cs` and `factory.cs` build for `net10.0` whichever SDK runs them, so a newer SDK on the PC can't leave a .NET 11 build in the shared cache ("Could not load System.Runtime, Version=11.0.0.0" in a hook).
+
 ## v0.3.2: fewer stops, fewer questions
 
 - **Second fix round:** when the review of the fixes finds something small (at most 2 findings, often a test that no longer guards code a fix moved), it becomes fix round 2 in the same build instead of a stop. A third review with findings still stops. At most 5 fix tasks in all.
