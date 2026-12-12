@@ -596,6 +596,7 @@ Set-Content src/App/App.csproj '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><Pac
 $look = "Status: Approved 2026-12-11`n## Glossary`n| Term | Meaning |`n|---|---|`n| Hold | the call waits |`n## Differences from existing behaviour`nnone`n## Tasks"
 Set-Content specs/010-nolines.md "# Plan: nolines`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
 Set-Content specs/011-na.md "# Plan: na`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```n**Reuse:** build new because test`n**Design:** n/a (no screen)`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+Set-Content specs/013-paths.md "# Plan: paths`n$look`n### Task 1: hold button`n**Files:** ``src/App/HoldButton.axaml```n**Reuse:** build new because test`n**Design:** ``Downloads/design.html``, call panel (2020-01-01); the button lives in ``HoldButton.axaml``; see ``src/Nope.cs```nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
 Set-Content specs/012-hold.md "# Plan: hold`n$look`n### Task 1: hold button`n**Files:** ``src/App/Main.axaml```n**Reuse:** SIPSorcery ``SIPUserAgent.Hold()`` (https://sipsorcery-org.github.io)`n**Design:** design.html, call panel (2020-01-01)`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
 git add -A; git commit -qm init
 Expect "a plan without Reuse and Design lines is refused" (F start specs/010-nolines.md) 1
@@ -603,6 +604,10 @@ ExpectOutput "it asks for the Reuse line" @('start', 'specs/010-nolines.md') 'Ta
 ExpectOutput "it asks for the Design line" @('start', 'specs/010-nolines.md') 'Task 1 has no "\*\*Design:\*\*" line'
 ExpectOutput "a screen task cannot be Design n/a" @('start', 'specs/011-na.md') 'changes screen files'
 ExpectOutput "design prints the design file" @('design') 'design: design\.html'
+$pathsOut = & dotnet run .factory/factory.cs -- start specs/013-paths.md 2>&1 | Out-String
+Expect "the design file is not a missing path" ($pathsOut -match 'mentions .*design') $false
+Expect "a bare file name in a Files line path is not missing" ($pathsOut -match 'mentions HoldButton') $false
+Expect "a really missing file is still refused" ($pathsOut -match 'mentions src/Nope\.cs') $true
 ExpectOutput "design lists the libraries with versions" @('design') 'SIPSorcery 8\.0\.23'
 $startOut = & dotnet run .factory/factory.cs -- start specs/012-hold.md 2>&1 | Out-String
 Expect "a plan with Reuse and Design lines starts" $LASTEXITCODE 0
@@ -625,11 +630,17 @@ F red F2 --test (Green F2) | Out-Null
 Pass F2
 Expect "fix F2 passes" (F check F2) 0
 Expect "fix F2 commits" (F commit F2) 0
-Expect "a second fix round stops the build" (F fix "still broken") 2
+# v0.3.2: a second, small round (at most 2 findings); a third review with findings stops.
+Expect "a second review's small finding becomes fix round 2" (F fix "test no longer guards the moved code") 0
+Expect "a second small finding joins round 2" (F fix "second small finding") 0
+Expect "round 2 takes at most 2 findings" (F fix "third finding in round 2") 2
+ExpectOutput "the fix task brief asks about tests that guard moved code" @('task', 'F3') 'Tests that guard moved code'
+foreach ($f in 'F3', 'F4') { F red $f --test (Green $f) | Out-Null; Pass $f; Expect "fix $f passes" (F check $f) 0; Expect "fix $f commits" (F commit $f) 0 }
+Expect "a third fix round stops the build" (F fix "still broken") 2
 Expect "final-check after the fixes" (F final-check) 0
 Expect "finish" (F finish) 0
 $m5 = Get-Content .factory/metrics.jsonl | Select-Object -Last 1 | ConvertFrom-Json
-Expect "metrics count the review fix tasks" $m5.review_fix_tasks 2
+Expect "metrics count the review fix tasks" $m5.review_fix_tasks 4
 Expect "metrics count the tasks with a library in Reuse" $m5.reuse_named 1
 Expect "metrics count the tasks with a Design line" $m5.design_tasks 1
 Expect "the retro flags possible reinvention" ($m5.reinvention_flags -ge 1) $true
@@ -637,7 +648,7 @@ Expect "the retro flags a design gap" ($m5.design_gap_flags -ge 1) $true
 $retro5 = Get-Content (Join-Path (git rev-parse --git-common-dir) 'factory/retros/012-hold.md') -Raw
 Expect "the retro has warning signs" ($retro5 -match '## Warning signs') $true
 Expect "the retro names the library" ($retro5 -match 'reinvention: .*SIPSorcery') $true
-Expect "the merge request lists the review fixes" ((Get-Content .factory/pr-body.md -Raw) -match 'Review fixes in this build:\*\* 2') $true
+Expect "the merge request lists the review fixes" ((Get-Content .factory/pr-body.md -Raw) -match 'Review fixes in this build:\*\* 4') $true
 Expect "reinvention is a retro bucket" (F decide --bucket reinvention --change "docs/libraries.md: hold uses SIPUserAgent.Hold()" --metric reinvention_flags) 0
 Pop-Location
 
