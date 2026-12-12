@@ -25,11 +25,22 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.3.2: fewer stops, fewer questions
+
+- **Second fix round:** when the review of the fixes finds something small (at most 2 findings, often a test that no longer guards code a fix moved), it becomes fix round 2 in the same build instead of a stop. A third review with findings still stops. At most 5 fix tasks in all.
+- **Fix tasks check their own tests:** a fix that moves code lists the tests covering it and makes sure each still fails if the old bug came back.
+- **Plan path check:** the design file named in `"design"` is accepted wherever it lives (for example Downloads), and a bare file name counts when a task's Files line gives its full path.
+- **/retro asks at most 3 questions**, one at a time with a recommended answer: the main problem, the one change, and the context updates as one list. Buckets are sorted silently.
+
+## v0.3.1: same agent mode every time
+
+The implementer and the `/spec` edge-case reviewer always run in the foreground. Only the whole-feature review in `/build` and the three look-first agents in `/spec` run in the background, because Claude has other work to do while they run. Before this, Claude picked each time.
+
 ## v0.3.0: look before building, fix in the same build
 Fewer builds per feature: most of the time went into second and third builds that only fixed the first.
 - **`/spec` looks before it plans:** three read-only agents at once: the code search, a **`reuse-scout`** (reads the libraries and versions from the `.csproj` files, searches their official docs, examples and source, and the reference projects in `"references"`), and, for screens, a **`design-checker`** (reads the finished design file in `"design"` and lists what the screen must show). `factory design` prints the design file and its date, the references and the libraries. What the reuse agent learns goes into `docs/libraries.md`, which the next spec reads first.
 - **Every task says what it reuses and which design it follows:** with `"design"` or `"references"` in `.factory/config.json`, `factory start` refuses a task without a `**Reuse:**` line (a library call with its docs link, or "build new because ..."), and with `"design"`, without a `**Design:**` line (a task that changes screen files can't be `n/a`). Start warns when the design file is newer than the dates the plan's Design lines name.
-- **Review first, fix in the same build, then one full check:** `/build` runs the review of the whole feature before the full check. `factory fix "<finding>"` turns each real finding into a fix task (`F1`, `F2`, ..., at most 5, starting on Opus high), built like any task. One round: a second review that still finds problems stops the build. The full check runs once, after the fixes.
+- **Review first, fix in the same build, then one full check:** `/build` runs the review of the whole feature before the full check. `factory fix "<finding>"` turns each real finding into a fix task (`F1`, `F2`, ..., at most 5, starting on Opus high), built like any task. Up to two rounds (v0.3.2): the second takes at most 2 small findings; a third review that still finds problems stops the build. The full check runs once, after the fixes.
 - **Retro warning signs:** `finish` writes `## Warning signs` into the retro: **reinvention** (a task that took retries, or a review fix, in code that uses one of the project's libraries) and **design-gap** (the design changed after the plan or during the build, or review findings about the screen). `/retro` asks about each; new buckets `design-gap` and `reinvention`.
 - **New metrics:** `review_fix_tasks`, `reuse_named`, `design_tasks`, `reinvention_flags`, `design_gap_flags`.
 - **Settings:** web search and reading common docs sites (Microsoft Learn, GitHub, NuGet, Avalonia, SIPSorcery, Deepgram) are allowed, so the reuse agent runs without prompts. Re-merge the template into the repo's `.claude/settings.json` after updating.

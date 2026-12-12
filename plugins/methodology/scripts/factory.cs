@@ -88,6 +88,8 @@ string[] HigherIsBetter = { "first_pass_rate", "done_when_coverage", "test_first
 // v0.3.0: design-gap (built from an old or unread design) and reinvention (wrote what a library already does).
 string[] Buckets = { "spec-gap", "context-gap", "model-slip", "design-gap", "reinvention" };
 const int MaxFixTasks = 5; // review findings turned into fix tasks in one build (v0.3.0); more means the plan was wrong
+const int MaxFixRounds = 2; // v0.3.2: a second, small round (at most MaxSecondRoundFixes findings) before a review stops the build
+const int MaxSecondRoundFixes = 2;
 
 if (args.Length == 0) Usage();
 switch (args[0])
@@ -544,14 +546,15 @@ void Commit(string taskId, string? message)
     if (tasks.All(t => Str(t!, "status") == "committed"))
     {
         state["status"] = "tasks-done";
-        // One fix round per build (v0.3.0): once the fix tasks are committed, a second review with findings stops.
-        if (tasks.Any(t => t!["fix"]?.GetValue<bool>() == true)) state["fix_round_done"] = true;
+        // A fix round is done once its fix tasks are committed (v0.3.2: up to two rounds per build).
+        var lastRound = tasks.Where(t => t!["fix"]?.GetValue<bool>() == true).Select(t => t!["round"]?.GetValue<int>() ?? 1).DefaultIfEmpty(0).Max();
+        if (lastRound > 0) state["fix_rounds_done"] = lastRound;
     }
     Save(state);
     Console.WriteLine($"Committed task {taskId}: {msg}");
     var left = tasks.Where(t => Str(t!, "status") != "committed").Select(t => Str(t!, "id")).ToList();
     Console.WriteLine(left.Count > 0 ? $"Tasks left: {string.Join(", ", left)}"
-        : state["fix_round_done"]?.GetValue<bool>() == true ? "All tasks and fixes done. Next: review the fixes, then factory final-check."
+        : FixRoundsDone(state) > 0 ? "All tasks and fixes done. Next: review the fixes, then factory final-check."
         : "All tasks done. Next: Code Evaluation.");
 }
 
@@ -562,7 +565,8 @@ void StopCommand(string reason)
 }
 
 // A real problem the review of the whole feature found becomes a fix task in this same build (v0.3.0), instead of a
-// stop, a new /spec and a second build with its own full check. One round: findings of a second review stop the build.
+// stop, a new /spec and a second build with its own full check. Up to two rounds (v0.3.2): the second takes at most two
+// small findings (often a test that no longer guards moved code); findings of a third review stop the build.
 void Fix(string finding)
 {
     var state = LoadJson(StatePath, "No build in progress.");
@@ -570,15 +574,22 @@ void Fix(string finding)
     var tasks = state["tasks"]!.AsArray();
     var fixes = tasks.Where(t => t!["fix"]?.GetValue<bool>() == true).ToList();
     var status = Str(state, "status");
+    var done = FixRoundsDone(state);
+    var round = done + 1;
+    bool InRound(JsonNode t) => (t["round"]?.GetValue<int>() ?? 1) == round;
+    var inRound = fixes.Count(t => InRound(t!));
     // More findings may join the round until its first fix task starts.
-    var roundOpen = status == "tasks-done" && state["fix_round_done"]?.GetValue<bool>() != true
-        || status == "building" && fixes.Count > 0 && fixes.All(t => t!["red"] == null && t!["attempts"]!.GetValue<int>() == 0)
-           && tasks.Where(t => t!["fix"]?.GetValue<bool>() != true).All(t => Str(t!, "status") == "committed");
-    if (state["fix_round_done"]?.GetValue<bool>() == true)
-        Die("this build already had its fix round. A second review that still finds problems stops the build: factory stop \"<reason>\".", 2);
+    var roundOpen = status == "tasks-done"
+        || status == "building" && inRound > 0
+           && fixes.Where(t => InRound(t!)).All(t => t!["red"] == null && t!["attempts"]!.GetValue<int>() == 0)
+           && tasks.Where(t => !(t!["fix"]?.GetValue<bool>() == true && InRound(t!))).All(t => Str(t!, "status") == "committed");
+    if (done >= MaxFixRounds)
+        Die($"this build already had {done} fix rounds. A review that still finds problems stops the build: factory stop \"<reason>\".", 2);
     if (!roundOpen) Die($"feature is {status}; fix runs after every task is committed and the review of the whole feature found problems.");
     if (fixes.Count >= MaxFixTasks)
         Die($"{fixes.Count} fix tasks already: this many findings mean the plan was wrong. Stop the build: factory stop \"<reason>\".", 2);
+    if (round > 1 && inRound >= MaxSecondRoundFixes)
+        Die($"the second fix round takes at most {MaxSecondRoundFixes} small findings. More means the first fixes went wrong: factory stop \"<reason>\".", 2);
     var id = $"F{fixes.Count + 1}";
     var name = finding.Replace("\r", "").Split('\n')[0].Trim();
     if (name.Length > 80) name = name[..77] + "...";
@@ -591,14 +602,19 @@ void Fix(string finding)
         ["started"] = null,
         ["ended"] = null,
         ["fix"] = true,
+        ["round"] = round,
         ["finding"] = finding.Trim(),
     });
     state["status"] = "building";
     state["final_check"] = null;
     Save(state);
-    Console.WriteLine($"Fix task {id} added: {name}");
+    Console.WriteLine($"Fix task {id} added (fix round {round} of {MaxFixRounds}): {name}");
     Console.WriteLine($"Build it like any task: factory route {id}, a new implementer (red, check), then factory commit {id}. After the fixes, review again, then factory final-check.");
 }
+
+// Fix rounds whose fix tasks are all committed. Builds started before v0.3.2 recorded one round as fix_round_done.
+int FixRoundsDone(JsonNode state) =>
+    state["fix_rounds_done"]?.GetValue<int>() ?? (state["fix_round_done"]?.GetValue<bool>() == true ? 1 : 0);
 
 // Where the finished design is and how old it is, and the places to look for existing solutions (v0.3.0).
 // /spec runs this before planning, so the design agent reads the right file and the plan can name its date.
@@ -1488,7 +1504,8 @@ string TaskText(JsonNode state, string taskId)
         return $"### Task {taskId}: {Str(fix, "name")}\n" +
             "- **Fix for a review finding of the whole feature.** Fix only this problem, in the code the earlier tasks wrote.\n" +
             $"- **Finding:**\n  {Str(fix, "finding").Replace("\n", "\n  ")}\n" +
-            "- **Done when:** a test that reproduces the finding fails first (red), then passes, and the earlier tasks' tests still pass.\n";
+            "- **Done when:** a test that reproduces the finding fails first (red), then passes, and the earlier tasks' tests still pass.\n" +
+            "- **Tests that guard moved code:** if the fix moves or rewrites code that earlier tests cover (another thread, another class, async), list those tests in your report and, for each, say why it would still FAIL if the old bug came back. If one would not, make it do so in this task.\n";
     var text = File.ReadAllText(Str(state, "plan"));
     return Regex.Match(text, $@"^###\s*Task\s+{Regex.Escape(taskId)}\s*:.*?(?=^###?\s|\z)", RegexOptions.Multiline | RegexOptions.Singleline).Value;
 }
@@ -1892,6 +1909,8 @@ List<string> PlanProblems(string text, JsonNode? config = null)
         .SelectMany(l => Regex.Matches(l, "`([^`]+)`").Select(m => m.Groups[1].Value)).ToHashSet();
     var pathLike = new Regex(@"`([^`\s<>*:]+/|[^`\s<>*:]*\.(?:cs|csproj|sln|slnx|props|targets|md|json|ps1|cmd|sh|xml|xaml|axaml|yml|yaml|config|txt|ts|js|py|go|html|css))`", RegexOptions.IgnoreCase);
     var missing = new List<string>();
+    var designName = config == null ? "" : Path.GetFileName(Str(config, "design").Replace('\\', '/'));
+    var taskFileNames = taskFiles.Select(f => Path.GetFileName(f.TrimEnd('/'))).ToHashSet(StringComparer.OrdinalIgnoreCase);
     foreach (var line in lines)
     {
         if (line.Contains("(new)", StringComparison.OrdinalIgnoreCase)) continue;
@@ -1902,6 +1921,10 @@ List<string> PlanProblems(string text, JsonNode? config = null)
             if (m.Groups[1].Value.EndsWith('/') && m.Groups[1].Value.TrimEnd('/').IndexOf('/') < 0) continue;
             var p = m.Groups[1].Value.TrimEnd('/', '.', ',');
             if (taskFiles.Contains(m.Groups[1].Value) || File.Exists(p) || Directory.Exists(p) || missing.Contains(p)) continue;
+            // v0.3.2: the design file lives where config "design" says (often outside the repo, e.g. Downloads), and a
+            // bare file name is fine when a task's Files line already gives its full path.
+            if (designName != "" && string.Equals(Path.GetFileName(p.Replace('\\', '/')), designName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (p.IndexOf('/') < 0 && p.IndexOf('\\') < 0 && taskFileNames.Contains(p)) continue;
             missing.Add(p);
         }
     }
