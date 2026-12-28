@@ -70,6 +70,6 @@ Do not ask the user about buckets. Only the main problem is shown to them, as qu
 - Run `factory proposals`. If none are waiting, skip this step.
 - Show them as ONE numbered list (question 3): for each, the file, the change in one line, and your recommendation with one reason. The user answers once: accept all, reject all, or the numbers to reject.
 - **Accept:** run `factory proposal <N> --accept`. Claude Code asks the user to approve that command: that prompt is their signature, so never work around it. Then make exactly the proposed change, nothing more.
-  - `CLAUDE.md` (root or folder) or `.claude/`: put all accepted changes of this retro on ONE branch `harness/context-<YYYY-MM-DD>` from the base branch, commit them there (never on a feature branch), and tell the user to open the merge request for whoever approves harness changes in this repo.
+  - `CLAUDE.md` (root or folder) or `.claude/`: put all accepted changes of this retro on ONE branch `harness/context-<YYYY-MM-DD>` from the base branch (with Gitflow that is develop, never main, so main only changes at a release), commit them there (never on a feature branch), and tell the user to open the merge request for whoever approves harness changes in this repo.
   - Other docs (for example the roadmap): commit on the current branch or with the next feature, as the user prefers.
 - **Reject:** `factory proposal <N> --reject "<the user's reason>"`.

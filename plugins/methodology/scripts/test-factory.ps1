@@ -652,6 +652,62 @@ Expect "the merge request lists the review fixes" ((Get-Content .factory/pr-body
 Expect "reinvention is a retro bucket" (F decide --bucket reinvention --change "docs/libraries.md: hold uses SIPUserAgent.Hold()" --metric reinvention_flags) 0
 Pop-Location
 
+# ---------- Gitflow guards (v0.4.0, ADR-017) ----------
+$dirG = Join-Path ([IO.Path]::GetTempPath()) ("factory-gitflow-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory $dirG | Out-Null
+Push-Location $dirG
+git init -q -b main
+git config user.email test@example.com
+git config user.name test
+New-Item -ItemType Directory .factory, specs | Out-Null
+Copy-Item $fc .factory/factory.cs
+Set-Content .gitignore ".factory/state.json`n.factory/last-check.txt" -Encoding ascii
+if ($onWindows) { Set-Content .factory/config.json '{"check": "cmd /c exit 0", "branching": "gitflow"}' -Encoding ascii }
+else { Set-Content .factory/config.json '{"check": "true", "branching": "gitflow"}' -Encoding ascii }
+Set-Content specs/003-old.md "# Plan: old" -Encoding ascii
+git add -A; git commit -qm init
+git branch develop
+# A plan /spec committed on its own branch from develop (Gitflow).
+git switch -q -c feature/007-cart develop
+Set-Content specs/007-cart.md "# Plan: cart`n$good`n### Task 1: add button`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+git add -A; git commit -qm "spec: cart"
+# A plan on a branch that also holds code: stacked on other work.
+git switch -q -c feature/008-stacked develop
+Set-Content app.cs "code" -Encoding ascii
+Set-Content specs/008-stacked.md "# Plan: stacked`n$good`n### Task 1: x`nTricky inputs: none (test)`nGap checklist: none (test)" -Encoding ascii
+git add -A; git commit -qm "code and spec"
+git switch -q main
+ExpectOutput "gitflow: next-number counts plans on every branch" @('next-number') '(?m)^009'
+ExpectOutput "gitflow: next-number reserves a number" @('next-number', 'refunds') 'Reserved 009'
+ExpectOutput "gitflow: a reserved number is skipped" @('next-number') '(?m)^010'
+git switch -q feature/007-cart
+git switch -q main
+git checkout -q feature/007-cart -- specs/007-cart.md; git commit -qm "plan on main" 2>$null | Out-Null
+ExpectOutput "gitflow: start refuses main" @('start', 'specs/007-cart.md') 'Gitflow: you are on .main.'
+git switch -q feature/008-stacked
+ExpectOutput "gitflow: start refuses a plan branch that holds code" @('start', 'specs/008-stacked.md') 'stacked on other work'
+git switch -q feature/007-cart
+Expect "gitflow: start runs on the plan's own branch" (F start specs/007-cart.md) 0
+$stateG = Get-Content .factory/state.json -Raw | ConvertFrom-Json
+Expect "gitflow: the merge request goes into develop" $stateG.base 'develop'
+F stop "test over" | Out-Null
+Remove-Item .factory/state.json
+git switch -q develop
+ExpectOutput "gitflow: hotfix starts only from main" @('hotfix', 'start', '1.0.1') 'starts from .main.'
+ExpectOutput "gitflow: a release needs a real version" @('release', 'start', 'one') 'should look like'
+$relOut = & dotnet run .factory/factory.cs -- release start 1.0 2>&1 | Out-String
+Expect "gitflow: release start makes the branch" ((git branch --show-current) -eq 'release/1.0') $true
+Expect "gitflow: release start says what comes next" ($relOut -match 'factory release finish 1.0') $true
+ExpectOutput "gitflow: tag only on main" @('tag', '1.0.0') 'tags go on .main.'
+git switch -q main
+git merge -q --no-ff release/1.0 -m "Release 1.0" 2>$null | Out-Null
+$tagOut = & dotnet run .factory/factory.cs -- tag 1.0.0 2>&1 | Out-String
+Expect "gitflow: tag marks main" ((git tag --list 'v1.0.0') -eq 'v1.0.0') $true
+ExpectOutput "gitflow: the same tag twice is refused" @('tag', '1.0.0') 'already exists'
+Set-Content .factory/config.json '{"check": "true"}' -Encoding ascii
+ExpectOutput "simple branching: release is refused" @('release', 'start', '2.0') 'Gitflow step'
+Pop-Location
+
 if ($bad -eq 0) { Write-Host "`nAll checks passed. Test repo left at $dir" -ForegroundColor Green }
 else { Write-Host "`n$bad check(s) failed. Test repo left at $dir; send me the output." -ForegroundColor Red }
 

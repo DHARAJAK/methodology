@@ -72,7 +72,9 @@ Build a **glossary** as you go: the customer's words and what each means (for ex
 
 ## 5. Record
 Only now may you write files:
-- Save the plan to `<specs>/<NNN>-<short-name>.md` (next free number), with `Status: Approved <YYYY-MM-DD>`.
+- Get the number from the referee: `factory next-number <short-name>` (written `factory` as in /build: `dotnet run "${CLAUDE_PLUGIN_ROOT}/scripts/factory.cs" -- next-number <short-name>`). It looks at the plans on every branch and reserves the number for all worktrees on this PC, so two sessions never use the same one. Use the number it prints, unless the user set one by hand.
+- **Gitflow** (`"branching": "gitflow"` in `.factory/config.json`, v0.4.0): before saving, switch to the base branch (`base`, default `develop`) and pull, then create the plan's own branch `feature/<NNN>-<short-name>` from it. Save and commit there (below), then push it: `git push -u origin feature/<NNN>-<short-name>`. `/build` starts from this branch, and the plan and the code go into develop in ONE merge request. Never start the plan branch from another feature branch.
+- Save the plan to `<specs>/<NNN>-<short-name>.md`, with `Status: Approved <YYYY-MM-DD>`.
 - Add what the reuse agent found that is new to `docs/libraries.md` (create it if missing): one line per finding, `<library> <version>: <job> -> <call or pattern> (<docs link>)`. The next spec reads this before searching the web.
 - For each decision the plan lists, write an ADR in `<adrs>/` using the next free number. Follow the format and index in that folder's README if it has one; otherwise create the folder and an index.
 - Commit only those files (the plan, its ADRs, `docs/libraries.md`): `spec: <short-name>`. Do not start building.

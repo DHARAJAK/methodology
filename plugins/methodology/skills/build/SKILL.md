@@ -12,7 +12,8 @@ Build the approved plan `$ARGUMENTS`. You are a thin coordinator: subagents writ
 The referee is `dotnet run "${CLAUDE_PLUGIN_ROOT}/scripts/factory.cs" -- <command>`, written below as `factory <command>`. The path is filled in by Claude Code and works in Bash and PowerShell alike.
 
 ## 1. Start
-- Switch to the base branch first (`base` in `.factory/config.json`; if none, the repo's `main` or `master`) and pull. Exception: a plan that follows up a stopped build starts on that build's branch; `factory start` accepts that and puts both in one merge request. Then run `factory start $ARGUMENTS`. If it refuses, tell the user why and stop.
+- **Gitflow** (`"branching": "gitflow"` in `.factory/config.json`, v0.4.0): stay on the plan's own branch `feature/<NNN>-...` that /spec made (pull it), or switch to develop and pull. For a fix to a release or hotfix being tested, start on that `release/...` or `hotfix/...` branch: its merge request goes back into it. `factory start` refuses anything else (main, another feature, a plan branch that holds code).
+- Otherwise switch to the base branch first (`base` in `.factory/config.json`; if none, the repo's `main` or `master`) and pull. Exception: a plan that follows up a stopped build starts on that build's branch; `factory start` accepts that and puts both in one merge request. Then run `factory start $ARGUMENTS`. If it refuses, tell the user why and stop.
 - If it prints "try N at the same goal" (earlier plans have the same goal in their title, follow-up suffixes like "after the stopped 006 build" ignored), tell the user. At try 3 or more, stop before Task 1 and ask whether to build anyway: repeated stops on one goal usually mean the design needs to change, not the plan.
 - It creates the branch `feat/<plan>` and lists the tasks. If it says "Resuming", continue with the first task that is not committed (`factory status`).
 
