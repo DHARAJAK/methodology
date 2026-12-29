@@ -25,6 +25,10 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.4.1: Final check in CI
+
+When the merge request's pipeline already runs the full test suite, add `"final_check": "ci"` and `"final_check_local": "<command>"` to `.factory/config.json`. `factory final-check` then runs only the local command (what CI can't run, such as Windows-only tests, build and format), not the whole check. The merge request says to merge only on a green pipeline. Without these keys the full check runs on the PC as before.
+
 ## v0.4.0: Gitflow guards (ADR-017)
 
 Turn on with `"branching": "gitflow"` in `.factory/config.json` (`/onboard` asks). Without it nothing changes.

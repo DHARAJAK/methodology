@@ -387,6 +387,21 @@ Pass 21
 F check 1 | Out-Null; F commit 1 | Out-Null
 New-Item BROKEN -ItemType File | Out-Null
 git add BROKEN; git commit -qm "a break the repair does not fix"
+# "final_check": "ci" (v0.4.1): CI runs the full suite, so final-check runs only the local command.
+$fullConfig = Get-Content .factory/config.json -Raw
+Set-Content .factory/config.json ($fullConfig.Replace('"check":', '"final_check": "ci", "check":')) -Encoding ascii
+Expect "final_check ci without final_check_local is refused" (F final-check) 1
+ExpectOutput "it names the missing setting" @('final-check') 'needs \"final_check_local\"'
+if ($onWindows) { Set-Content local.cmd "@echo off`r`necho LOCAL PART" -Encoding ascii; $localCmd = '.\\local.cmd' } else { Set-Content local.sh "echo LOCAL PART" -Encoding ascii; $localCmd = 'sh local.sh' }
+git add local.*; git commit -qm "local check" | Out-Null
+Set-Content .factory/config.json ($fullConfig.Replace('"check":', "`"final_check`": `"ci`", `"final_check_local`": `"$localCmd`", `"check`":")) -Encoding ascii
+$runsBefore = (Get-Content .factory/runs.txt).Count
+ExpectOutput "with final_check ci, final-check runs only the local part and asks for a green pipeline" @('final-check') 'pipeline is green'
+Expect "the full check did not run on the PC" ((Get-Content .factory/runs.txt).Count) $runsBefore
+Expect "the pass records ci mode" ((Get-Content .factory/state.json -Raw | ConvertFrom-Json).final_check.mode) 'ci'
+Set-Content .factory/config.json '{"final_check": "both", "check": "x"}' -Encoding ascii
+Expect "an unknown final_check value is refused" (F final-check) 1
+Set-Content .factory/config.json $fullConfig -NoNewline -Encoding ascii
 Expect "first full-check failure: repair try" (F final-check) 1
 Expect "second full-check failure stops the build" (F final-check) 2
 Pop-Location

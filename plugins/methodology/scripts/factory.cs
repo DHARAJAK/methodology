@@ -47,6 +47,9 @@
 // is the live branch (default "main"). start then only runs on develop, on the plan's own feature/<NNN>-... branch
 // that /spec made (plan files only), or on a release/ or hotfix/ branch (its merge request goes back into that branch).
 // Without "branching" (or with "simple") everything works as before.
+// "final_check": "ci" (v0.4.1) with "final_check_local": "<command>": the pipeline of the merge request runs the full
+// suite, so final-check runs only the local command (what CI can't run, such as Windows-only tests, build, format).
+// The PR body then says to merge only on a green pipeline. Without it, final-check runs "check" as before.
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
 // worktrees and never pushed. The next start refuses until 'decide' records what changes because of it.
@@ -857,6 +860,7 @@ void Finish()
         ["tests_changed_after_red"] = tasks.Count(t => t["tests_changed_after_red"]?.GetValue<bool>() == true),
         ["final_repairs"] = state["final_repairs"]?.GetValue<int>() ?? 0,
         ["final_check_minutes"] = state["final_check_minutes"] is JsonNode fcm ? JsonValue.Create(Num(fcm)) : null,
+        ["final_check_mode"] = state["final_check"]?["mode"]?.GetValue<string>() ?? (FinalCheckInCi(config) ? "ci" : "local"),
         ["slow_tags_added"] = SlowTagsAdded(baseRef),
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
@@ -914,8 +918,10 @@ void Finish()
     var editedTests = tasks.Where(t => t["tests_changed_after_red"]?.GetValue<bool>() == true).Select(t => Str(t, "id")).ToList();
     if (editedTests.Count > 0)
         body.AppendLine().AppendLine($"**Tests changed after red:** task {string.Join(", ", editedTests)}. Check that each change fixed the test, not weakened it.");
+    if (state["final_check"]?["mode"]?.GetValue<string>() == "ci")
+        body.AppendLine().AppendLine("**Full test suite:** runs in this merge request's CI pipeline, not on the build PC. Merge only when the pipeline is green.");
     if (Num(metrics["final_repairs"]) > 0)
-        body.AppendLine().AppendLine("**Repair:** the full check found new problems once; a repair commit fixed them.");
+        body.AppendLine().AppendLine("**Repair:** the final check found new problems once; a repair commit fixed them.");
     var fixTasks = tasks.Where(t => t["fix"]?.GetValue<bool>() == true).ToList();
     if (fixTasks.Count > 0)
     {
@@ -950,12 +956,27 @@ void FinalCheckCommand()
     FinalCheck(state, LoadJson(ConfigPath, "Run /onboard first."));
 }
 
+// The command final-check runs: "check", or "final_check_local" when "final_check" is "ci" (v0.4.1).
+bool FinalCheckInCi(JsonNode config) => Str(config, "final_check") == "ci";
+
+string FinalCheckCommandOf(JsonNode config)
+{
+    var mode = Str(config, "final_check");
+    if (mode != "" && mode != "ci" && mode != "local") Die($"final_check in {ConfigPath} must be \"ci\" or \"local\", not \"{mode}\".");
+    if (!FinalCheckInCi(config)) return Str(config, "check");
+    var local = Str(config, "final_check_local");
+    if (local == "") Die($"\"final_check\": \"ci\" needs \"final_check_local\" in {ConfigPath}: the command for what CI can't run (for example Windows-only tests, build and format).");
+    return local;
+}
+
 void FinalCheck(JsonNode state, JsonNode config)
 {
+    var checkCommand = FinalCheckCommandOf(config);
+    var label = FinalCheckInCi(config) ? "local part of the check (CI runs the full suite)" : "full check";
     var repairing = ChangedFiles(state).Count > 0;
     if (repairing) FormatChangedFiles(config, state);
     var clock = Stopwatch.StartNew();
-    var (code, output) = Shell(Str(config, "check"));
+    var (code, output) = Shell(checkCommand);
     var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
     var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
     // A failure in a test file this branch never touched gets one re-run alone first; if it passes, the whole check
@@ -968,8 +989,8 @@ void FinalCheck(JsonNode state, JsonNode config)
         if (flaky != null)
         {
             RecordFlaky(state, null, flaky);
-            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the full check, then passed alone. Running the full check once more.");
-            (code, output) = Shell(Str(config, "check"));
+            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the {label}, then passed alone. Running it once more.");
+            (code, output) = Shell(checkCommand);
             newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
         }
     }
@@ -977,17 +998,17 @@ void FinalCheck(JsonNode state, JsonNode config)
     if (newProblems > 0)
     {
         var lines = ProblemLines(output).Except(baseline).OrderBy(x => x);
-        File.WriteAllText(LastCheckPath, "===== full check =====\n" + output + "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", lines));
+        File.WriteAllText(LastCheckPath, $"===== {label} =====\n" + output + "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", lines));
         var repairs = state["final_repairs"]?.GetValue<int>() ?? 0;
         if (repairs < MaxFinalRepairs)
         {
             state["final_repairs"] = repairs + 1;
             state["final_check"] = null;
             Save(state);
-            Console.WriteLine($"FAIL: the full check found {newProblems} new problem(s). One repair try: give {LastCheckPath} to a new implementer, then run factory final-check again.");
+            Console.WriteLine($"FAIL: the {label} found {newProblems} new problem(s). One repair try: give {LastCheckPath} to a new implementer, then run factory final-check again.");
             Environment.Exit(1);
         }
-        Stop(state, $"the full check found {newProblems} new problem(s) after the repair try. See {LastCheckPath}.");
+        Stop(state, $"the {label} found {newProblems} new problem(s) after the repair try. See {LastCheckPath}.");
     }
     if (repairing)
     {
@@ -1001,10 +1022,12 @@ void FinalCheck(JsonNode state, JsonNode config)
     {
         ["at"] = Now(),
         ["head"] = Git("rev-parse", "HEAD"),
+        ["mode"] = FinalCheckInCi(config) ? "ci" : "local",
         ["complexity"] = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count,
     };
     Save(state);
-    Console.WriteLine($"PASS: the full check found no new problems{(repairing ? "; the repair is committed" : "")}. Next: factory finish.");
+    Console.WriteLine($"PASS: the {label} found no new problems{(repairing ? "; the repair is committed" : "")}. Next: factory finish." +
+        (FinalCheckInCi(config) ? " Merge only when the merge request's pipeline is green." : ""));
 }
 
 // A passing final-check still counts when the folder is clean and only docs (.md) were committed since.
