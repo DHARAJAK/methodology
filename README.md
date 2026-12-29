@@ -25,6 +25,10 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.4.2: Already-built scout in /spec
+
+`/spec` now starts a fourth read-only agent, `feature-scout`, beside code search, reuse and design. It finds what the app already does for each part of the idea (screens, view models, services, endpoints, tables, tests) and marks it **Built**, **Built, differs** or **Missing**, with the file and line. You correct the table; the plan then gives Built parts no task, changes the existing files for Built, differs parts, and writes new code only for Missing parts. Each task's `Reuse:` line names the existing code it builds on, and the plan keeps the table under `## Already built`.
+
 ## v0.4.1: Final check in CI
 
 When the merge request's pipeline already runs the full test suite, add `"final_check": "ci"` and `"final_check_local": "<command>"` to `.factory/config.json`. `factory final-check` then runs only the local command (what CI can't run, such as Windows-only tests, build and format), not the whole check. The merge request says to merge only on a green pipeline. Without these keys the full check runs on the PC as before.
