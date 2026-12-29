@@ -14,6 +14,9 @@ Spec number: <NNN>
 - **In:** <what this feature does>
 - **Out of scope:** <what it deliberately does not do>
 
+## Already built
+<the feature-scout table, corrected by the user: | Part | Status | Where (file:line) | What the plan does |. Built parts get no task; Built, differs parts change the existing files; only Missing parts get new code>
+
 ## Differences from existing behaviour
 <where this deliberately differs from today's app, the POC or the docs, and why; or "none">
 
