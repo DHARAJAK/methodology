@@ -27,6 +27,11 @@
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- proposals [--count] (the ones waiting for you)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- proposal N --accept | --reject "reason" (accept always asks you)
 //   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- report [--days N] [--html] (summary; --html writes and opens a page with charts)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- next-number [short-name] (next free spec number across all branches and
+//                                                       worktrees; with a name it is reserved for this PC's worktrees, v0.4.0)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- release start|finish <version>   (Gitflow only, v0.4.0)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- hotfix  start|finish <version>   (Gitflow only, v0.4.0)
+//   dotnet run "$METHODOLOGY_ROOT/scripts/factory.cs" -- tag <version>  (on main after the release/hotfix merged: tag v<version>)
 //
 // .factory/config.json: "check" (required: the full check, run once at the end), "reviewer" (agent name, per task;
 // leave it out to rely on the review of the whole feature), "host" ("gitlab" | "github", default from the origin URL),
@@ -38,6 +43,13 @@
 // for example an HTML file; v0.3.0), "references" (projects, folders or URLs to look in for existing solutions; v0.3.0).
 // With "design" or "references" in config, every task in a plan needs a "**Reuse:**" line, and with "design" a
 // "**Design:**" line too (start refuses without them).
+// "branching": "gitflow" (v0.4.0, ADR-017) turns on the Gitflow guards: "base" is develop (default "develop"), "main"
+// is the live branch (default "main"). start then only runs on develop, on the plan's own feature/<NNN>-... branch
+// that /spec made (plan files only), or on a release/ or hotfix/ branch (its merge request goes back into that branch).
+// Without "branching" (or with "simple") everything works as before.
+// "final_check": "ci" (v0.4.1) with "final_check_local": "<command>": the pipeline of the merge request runs the full
+// suite, so final-check runs only the local command (what CI can't run, such as Windows-only tests, build, format).
+// The PR body then says to merge only on a green pipeline. Without it, final-check runs "check" as before.
 //
 // Improvement loop (ADR-016): finish writes a retro to <git common dir>/factory/retros/, shared by all
 // worktrees and never pushed. The next start refuses until 'decide' records what changes because of it.
@@ -114,6 +126,10 @@ switch (args[0])
     case "fix": if (args.Length < 2) Usage(); Fix(NoteText()); break;
     case "design": DesignCommand(); break;
     case "stop": StopCommand(args.Length > 1 ? args[1] : "stopped by /build"); break;
+    case "next-number": NextNumber(args.Length > 1 ? args[1] : null); break;
+    case "release": if (args.Length < 3) Usage(); FlowBranch("release", args[1], args[2]); break;
+    case "hotfix": if (args.Length < 3) Usage(); FlowBranch("hotfix", args[1], args[2]); break;
+    case "tag": if (args.Length < 2) Usage(); TagRelease(args[1]); break;
     case "report": Report(int.TryParse(Option("--days") ?? (args.Length > 1 ? args[1] : ""), out var d) ? d : 14, args.Contains("--html")); break;
     default: Usage(); break;
 }
@@ -193,14 +209,34 @@ void Start(string plan)
     var branch = $"feat/{feature}";
     // The feature must start from the configured base branch, or the PR/MR would carry unrelated commits.
     var current = Git("branch", "--show-current");
-    var configBase = Str(LoadJson(ConfigPath, "Run /onboard first."), "base");
+    var configBase = IsGitflow(startConfig) ? DevelopOf(startConfig) : Str(startConfig, "base");
     // A follow-up spec may build on top of a stopped build's branch: its commits then go into this MR too.
     var previous = File.Exists(StatePath) ? LoadJson(StatePath, "") : null;
     var stackedOn = previous != null && Str(previous, "status") == "stopped-recorded" && Str(previous, "branch") == current ? previous : null;
-    if (configBase != "" && current != configBase && stackedOn == null)
-        Die($"you are on '{current}'. Switch to the base branch '{configBase}' (and pull) first, or to the branch of the stopped build this plan follows up.");
-    // main, master, develop...: whatever the feature starts from, or what the stopped build was heading for.
-    var baseBranch = configBase != "" ? configBase : stackedOn != null ? BaseOf(new JsonObject(), stackedOn) : current;
+    string baseBranch = "";
+    if (IsGitflow(startConfig) && stackedOn == null)
+    {
+        // Gitflow guard (v0.4.0): a feature never starts from another feature, from main or from a stray branch.
+        if (current.StartsWith("release/") || current.StartsWith("hotfix/"))
+            baseBranch = current; // a fix for the release or hotfix being tested: its merge request goes back into it
+        else if (current == configBase)
+            baseBranch = configBase;
+        else if (OwnPlanBranchProblem(current, feature, configBase, specs, Folder(startConfig, "adrs", "docs/adr")) is { } why)
+        {
+            if (why != "") Die(why);
+            baseBranch = configBase; // the plan's own branch from /spec: plan and code go into develop in one merge request
+        }
+        else
+            Die($"Gitflow: you are on '{current}'. A build starts from '{configBase}', from this plan's own branch " +
+                $"(feature/{PlanNumber(feature)}-..., made by /spec), or from a release/ or hotfix/ branch. Switch there and pull first.");
+    }
+    else
+    {
+        if (configBase != "" && current != configBase && stackedOn == null)
+            Die($"you are on '{current}'. Switch to the base branch '{configBase}' (and pull) first, or to the branch of the stopped build this plan follows up.");
+        // main, master, develop...: whatever the feature starts from, or what the stopped build was heading for.
+        baseBranch = configBase != "" ? configBase : stackedOn != null ? BaseOf(new JsonObject(), stackedOn) : current;
+    }
     if (Git("branch", "--list", branch) != "") Die($"branch {branch} already exists. Delete it or rename the plan.");
     Git("switch", "-c", branch);
 
@@ -824,6 +860,7 @@ void Finish()
         ["tests_changed_after_red"] = tasks.Count(t => t["tests_changed_after_red"]?.GetValue<bool>() == true),
         ["final_repairs"] = state["final_repairs"]?.GetValue<int>() ?? 0,
         ["final_check_minutes"] = state["final_check_minutes"] is JsonNode fcm ? JsonValue.Create(Num(fcm)) : null,
+        ["final_check_mode"] = state["final_check"]?["mode"]?.GetValue<string>() ?? (FinalCheckInCi(config) ? "ci" : "local"),
         ["slow_tags_added"] = SlowTagsAdded(baseRef),
         ["attempts_sonnet"] = tried.Sum(t => AttemptsOn(t, "sonnet")),
         ["attempts_opus"] = tried.Sum(t => AttemptsOn(t, "opus")),
@@ -881,8 +918,10 @@ void Finish()
     var editedTests = tasks.Where(t => t["tests_changed_after_red"]?.GetValue<bool>() == true).Select(t => Str(t, "id")).ToList();
     if (editedTests.Count > 0)
         body.AppendLine().AppendLine($"**Tests changed after red:** task {string.Join(", ", editedTests)}. Check that each change fixed the test, not weakened it.");
+    if (state["final_check"]?["mode"]?.GetValue<string>() == "ci")
+        body.AppendLine().AppendLine("**Full test suite:** runs in this merge request's CI pipeline, not on the build PC. Merge only when the pipeline is green.");
     if (Num(metrics["final_repairs"]) > 0)
-        body.AppendLine().AppendLine("**Repair:** the full check found new problems once; a repair commit fixed them.");
+        body.AppendLine().AppendLine("**Repair:** the final check found new problems once; a repair commit fixed them.");
     var fixTasks = tasks.Where(t => t["fix"]?.GetValue<bool>() == true).ToList();
     if (fixTasks.Count > 0)
     {
@@ -917,12 +956,27 @@ void FinalCheckCommand()
     FinalCheck(state, LoadJson(ConfigPath, "Run /onboard first."));
 }
 
+// The command final-check runs: "check", or "final_check_local" when "final_check" is "ci" (v0.4.1).
+bool FinalCheckInCi(JsonNode config) => Str(config, "final_check") == "ci";
+
+string FinalCheckCommandOf(JsonNode config)
+{
+    var mode = Str(config, "final_check");
+    if (mode != "" && mode != "ci" && mode != "local") Die($"final_check in {ConfigPath} must be \"ci\" or \"local\", not \"{mode}\".");
+    if (!FinalCheckInCi(config)) return Str(config, "check");
+    var local = Str(config, "final_check_local");
+    if (local == "") Die($"\"final_check\": \"ci\" needs \"final_check_local\" in {ConfigPath}: the command for what CI can't run (for example Windows-only tests, build and format).");
+    return local;
+}
+
 void FinalCheck(JsonNode state, JsonNode config)
 {
+    var checkCommand = FinalCheckCommandOf(config);
+    var label = FinalCheckInCi(config) ? "local part of the check (CI runs the full suite)" : "full check";
     var repairing = ChangedFiles(state).Count > 0;
     if (repairing) FormatChangedFiles(config, state);
     var clock = Stopwatch.StartNew();
-    var (code, output) = Shell(Str(config, "check"));
+    var (code, output) = Shell(checkCommand);
     var baseline = File.Exists(BaselinePath) ? ProblemLines(File.ReadAllText(BaselinePath)) : new HashSet<string>();
     var newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
     // A failure in a test file this branch never touched gets one re-run alone first; if it passes, the whole check
@@ -935,8 +989,8 @@ void FinalCheck(JsonNode state, JsonNode config)
         if (flaky != null)
         {
             RecordFlaky(state, null, flaky);
-            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the full check, then passed alone. Running the full check once more.");
-            (code, output) = Shell(Str(config, "check"));
+            Console.WriteLine($"FLAKY: {string.Join(", ", flaky)} failed in the {label}, then passed alone. Running it once more.");
+            (code, output) = Shell(checkCommand);
             newProblems = code == 0 ? 0 : ProblemLines(output).Except(baseline).Count();
         }
     }
@@ -944,17 +998,17 @@ void FinalCheck(JsonNode state, JsonNode config)
     if (newProblems > 0)
     {
         var lines = ProblemLines(output).Except(baseline).OrderBy(x => x);
-        File.WriteAllText(LastCheckPath, "===== full check =====\n" + output + "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", lines));
+        File.WriteAllText(LastCheckPath, $"===== {label} =====\n" + output + "\n--- NEW problems (not in baseline) ---\n" + string.Join("\n", lines));
         var repairs = state["final_repairs"]?.GetValue<int>() ?? 0;
         if (repairs < MaxFinalRepairs)
         {
             state["final_repairs"] = repairs + 1;
             state["final_check"] = null;
             Save(state);
-            Console.WriteLine($"FAIL: the full check found {newProblems} new problem(s). One repair try: give {LastCheckPath} to a new implementer, then run factory final-check again.");
+            Console.WriteLine($"FAIL: the {label} found {newProblems} new problem(s). One repair try: give {LastCheckPath} to a new implementer, then run factory final-check again.");
             Environment.Exit(1);
         }
-        Stop(state, $"the full check found {newProblems} new problem(s) after the repair try. See {LastCheckPath}.");
+        Stop(state, $"the {label} found {newProblems} new problem(s) after the repair try. See {LastCheckPath}.");
     }
     if (repairing)
     {
@@ -968,10 +1022,12 @@ void FinalCheck(JsonNode state, JsonNode config)
     {
         ["at"] = Now(),
         ["head"] = Git("rev-parse", "HEAD"),
+        ["mode"] = FinalCheckInCi(config) ? "ci" : "local",
         ["complexity"] = Regex.Matches(output, @"CA1502|CA1505|S3776|S1541|cyclomatic|cognitive complexity", RegexOptions.IgnoreCase).Count,
     };
     Save(state);
-    Console.WriteLine($"PASS: the full check found no new problems{(repairing ? "; the repair is committed" : "")}. Next: factory finish.");
+    Console.WriteLine($"PASS: the {label} found no new problems{(repairing ? "; the repair is committed" : "")}. Next: factory finish." +
+        (FinalCheckInCi(config) ? " Merge only when the merge request's pipeline is green." : ""));
 }
 
 // A passing final-check still counts when the folder is clean and only docs (.md) were committed since.
@@ -1647,6 +1703,167 @@ void Status()
     if (state["stop_reason"] != null) Console.WriteLine($"Stopped because: {Str(state, "stop_reason")}");
 }
 
+// ---------- Gitflow (v0.4.0, ADR-017) ----------
+
+// "branching": "gitflow" in config turns on the guards below; anything else keeps the old single-base behaviour.
+bool IsGitflow(JsonNode config) => Str(config, "branching").Equals("gitflow", StringComparison.OrdinalIgnoreCase);
+string DevelopOf(JsonNode config) => Str(config, "base") is { Length: > 0 } b ? b : "develop";
+string MainOf(JsonNode config) => Str(config, "main") is { Length: > 0 } m ? m : "main";
+
+// "184" from "184-ci-tests"; "" when the plan name has no number.
+string PlanNumber(string feature) => Regex.Match(feature, @"^\d+").Value;
+
+// null: not this plan's own branch. "": it is, and it holds only plan files on top of develop. Otherwise: why not.
+// /spec (Gitflow) commits the plan on feature/<NNN>-<name>; building from there keeps plan and code in one merge request.
+string? OwnPlanBranchProblem(string current, string feature, string develop, string specs, string adrs)
+{
+    var number = PlanNumber(feature);
+    if (number == "" || !Regex.IsMatch(current, $@"^feature/0*{int.Parse(number)}-")) return null;
+    if (Run("git", new[] { "rev-parse", "--verify", "--quiet", develop }).Item1 != 0)
+        return $"Gitflow: the branch '{develop}' does not exist here. Run `git fetch origin {develop}` and `git branch {develop} origin/{develop}`.";
+    var extra = Git("diff", "--name-only", $"{develop}...HEAD").Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        .Select(f => f.Trim()).Where(f => !f.StartsWith(specs + "/") && !f.StartsWith(adrs + "/") && f != "docs/libraries.md").ToList();
+    if (extra.Count > 0)
+        return $"Gitflow: '{current}' holds more than the plan (for example {extra[0]}), so it is stacked on other work. " +
+               $"Start the plan's branch from '{develop}' again with /spec.";
+    var behind = Git("rev-list", "--count", $"HEAD..{develop}");
+    if (behind != "0")
+        Console.WriteLine($"Note: '{develop}' has {behind} commit(s) this plan branch does not have. The merge request will show them as already merged; nothing to do.");
+    return "";
+}
+
+// The next free spec number, so two sessions or worktrees never write two plans with the same number.
+// Counts plans in the specs folder on every local and remote branch, plus the numbers reserved on this PC
+// (<git common dir>/factory/reserved-numbers.json, shared by all worktrees). With a name, reserves the number.
+void NextNumber(string? name)
+{
+    var config = LoadJson(ConfigPath, "Run /onboard first.");
+    var specs = Folder(config, "specs", "specs");
+    var numbers = new List<int>();
+    var width = 3;
+    void Add(string file)
+    {
+        var m = Regex.Match(Path.GetFileName(file.Trim()), @"^(\d+)-");
+        if (!m.Success) return;
+        numbers.Add(int.Parse(m.Groups[1].Value));
+        width = Math.Max(width, m.Groups[1].Value.Length);
+    }
+    if (Directory.Exists(specs)) foreach (var f in Directory.GetFiles(specs)) Add(f);
+    foreach (var gitRef in Git("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+    {
+        if (gitRef.EndsWith("/HEAD")) continue;
+        var (code, listing) = Run("git", new[] { "ls-tree", "--name-only", gitRef.Trim(), specs + "/" });
+        if (code == 0) foreach (var f in listing.Split('\n', StringSplitOptions.RemoveEmptyEntries)) Add(f);
+    }
+    var reservedPath = Path.Combine(LoopDir, "reserved-numbers.json");
+    var reserved = File.Exists(reservedPath) ? JsonNode.Parse(File.ReadAllText(reservedPath))!.AsArray() : new JsonArray();
+    foreach (var r in reserved) numbers.Add(r!["number"]!.GetValue<int>());
+    var next = (numbers.Count == 0 ? 0 : numbers.Max()) + 1;
+    var text = next.ToString().PadLeft(width, '0');
+    Console.WriteLine(text);
+    if (string.IsNullOrWhiteSpace(name)) return;
+    reserved.Add(new JsonObject { ["number"] = next, ["name"] = name.Trim(), ["branch"] = Git("branch", "--show-current"), ["date"] = Now() });
+    Directory.CreateDirectory(LoopDir);
+    File.WriteAllText(reservedPath, reserved.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    Console.WriteLine($"Reserved {text} for '{name.Trim()}' (every worktree on this PC skips it). Push the plan branch soon so other PCs see it too.");
+}
+
+// release start|finish <version> and hotfix start|finish <version>.
+// start: release/<v> from develop, hotfix/<v> from main, both up to date with origin, then pushed.
+// finish: opens the two merge requests Gitflow needs: into main (to go live) and into develop (so nothing is lost).
+void FlowBranch(string kind, string action, string version)
+{
+    var config = LoadJson(ConfigPath, "Run /onboard first.");
+    if (!IsGitflow(config)) Die($"{kind} branches are a Gitflow step. Set \"branching\": \"gitflow\" in {ConfigPath} (run /onboard) first.");
+    if (!Regex.IsMatch(version, @"^\d+\.\d+(\.\d+)?$")) Die($"version '{version}' should look like 1.0 or 1.0.1.");
+    var develop = DevelopOf(config);
+    var main = MainOf(config);
+    var branch = $"{kind}/{version}";
+    var from = kind == "release" ? develop : main;
+    if (Git("status", "--porcelain", "--untracked-files=no") != "") Die("working tree has uncommitted changes. Commit or stash them first.");
+    if (File.Exists(StatePath) && Str(LoadJson(StatePath, ""), "status") == "building") Die("a /build is in progress. Finish or stop it first.");
+    var current = Git("branch", "--show-current");
+    if (action == "start")
+    {
+        if (current != from) Die($"a {kind} starts from '{from}'. Run `git switch {from}` and `git pull` first.");
+        if (Git("branch", "--list", branch) != "") Die($"branch {branch} already exists.");
+        var others = Git("branch", "-a", "--list", $"*{kind}/*").Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(b => b.Trim().TrimStart('*').Trim()).ToList();
+        if (kind == "release" && others.Count > 0)
+            Console.WriteLine($"Warning: another release branch exists ({others[0]}). Gitflow keeps one release at a time; finish that one first if you can.");
+        if (OriginBehind(from) is { } msg) Die(msg);
+        Git("switch", "-c", branch);
+        var (code, output) = Run("git", new[] { "push", "-u", "origin", branch });
+        Console.WriteLine(code == 0 ? $"Created and pushed {branch} from {from}." : $"Created {branch} from {from}, but the push failed: {output.Trim()}\nPush it yourself: git push -u origin {branch}");
+        Console.WriteLine(kind == "release"
+            ? $"Next: set the version to {version} where this project keeps it (for .NET: <Version> in Directory.Build.props) and commit it here. " +
+              $"Deploy {branch} to the test server. Fixes: /build a small plan from this branch (its merge request goes into {branch}). " +
+              $"When it is approved: factory release finish {version}"
+            : $"Next: fix only the bug. /build a small plan from this branch (its merge request goes into {branch}), set the version to {version}, then: factory hotfix finish {version}");
+        return;
+    }
+    if (action != "finish") Usage();
+    if (current != branch) Die($"run this on {branch} (git switch {branch}).");
+    var (fetchCode, _) = Run("git", new[] { "fetch", "origin", branch });
+    if (fetchCode != 0 || Git("rev-parse", "HEAD") != Git("rev-parse", $"origin/{branch}"))
+        Die($"{branch} is not the same as on origin. Push it (git push origin {branch}) or pull it first.");
+    var host = HostOf(config);
+    var title = kind == "release" ? $"Release {version}" : $"Hotfix {version}";
+    foreach (var target in new[] { main, develop })
+    {
+        var body = target == main
+            ? $"{title}: merge into {main} to go live. After it is merged: `factory tag {version}` on {main}, then deploy the tag."
+            : $"{title}: merge the same fixes back into {develop}, so the next version keeps them.";
+        var (cli, cliArgs) = host == "gitlab"
+            ? ("glab", new[] { "mr", "create", "--source-branch", branch, "--target-branch", target, "--title", $"{title} into {target}", "--description", body, "--yes" })
+            : ("gh", new[] { "pr", "create", "--head", branch, "--base", target, "--title", $"{title} into {target}", "--body", body });
+        try
+        {
+            var (code, output) = Run(cli, cliArgs);
+            Console.WriteLine(output.Trim());
+            if (code != 0) Console.WriteLine($"Could not open the merge request into {target}. Open it by hand: {branch} -> {target}.");
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Console.WriteLine($"{cli} is not installed. Open two merge requests by hand: {branch} -> {main} and {branch} -> {develop}.");
+            break;
+        }
+    }
+    Console.WriteLine($"Merge the one into {main} first. Then on {main}: git pull, factory tag {version}. Then merge the one into {develop} and delete {branch}.");
+}
+
+// tag <version>: on main, after the release or hotfix merged. Tags v<version> and pushes the tag: the deploy builds from it.
+void TagRelease(string version)
+{
+    var config = LoadJson(ConfigPath, "Run /onboard first.");
+    if (!IsGitflow(config)) Die($"tag is a Gitflow step. Set \"branching\": \"gitflow\" in {ConfigPath} first.");
+    if (!Regex.IsMatch(version, @"^\d+\.\d+(\.\d+)?$")) Die($"version '{version}' should look like 1.0.0.");
+    var main = MainOf(config);
+    var tag = "v" + version;
+    if (Git("branch", "--show-current") != main) Die($"tags go on '{main}', the live branch. Run `git switch {main}` and `git pull` first.");
+    if (Git("status", "--porcelain", "--untracked-files=no") != "") Die("working tree has uncommitted changes.");
+    if (OriginBehind(main) is { } msg) Die(msg);
+    if (Run("git", new[] { "rev-parse", "--verify", "--quiet", $"refs/tags/{tag}" }).Item1 == 0) Die($"tag {tag} already exists.");
+    // The release or hotfix branch must already be merged, or the tag would mark code that never went through it.
+    var short2 = string.Join('.', version.Split('.').Take(2));
+    var merged = new[] { $"release/{version}", $"release/{short2}", $"hotfix/{version}" }
+        .Select(b => $"origin/{b}").Where(r => Run("git", new[] { "rev-parse", "--verify", "--quiet", r }).Item1 == 0).ToList();
+    if (merged.Count > 0 && !merged.Any(r => Run("git", new[] { "merge-base", "--is-ancestor", r, "HEAD" }).Item1 == 0))
+        Die($"{merged[0]} is not merged into {main} yet. Merge its merge request first, then git pull.");
+    Git("tag", "-a", tag, "-m", $"Release {version}");
+    var (code, output) = Run("git", new[] { "push", "origin", tag });
+    Console.WriteLine(code == 0 ? $"Tagged {main} as {tag} and pushed the tag. Deploy {tag}." : $"Tagged {tag} here, but the push failed: {output.Trim()}\nPush it: git push origin {tag}");
+}
+
+// A message if the local branch is behind origin (fetch first; no origin = fine), otherwise null.
+string? OriginBehind(string branch)
+{
+    if (Run("git", new[] { "remote", "get-url", "origin" }).Item1 != 0) return null;
+    var (fetchCode, fetchOut) = Run("git", new[] { "fetch", "origin", branch });
+    if (fetchCode != 0) return $"could not fetch {branch} from origin: {fetchOut.Trim()}";
+    var behind = Git("rev-list", "--count", $"{branch}..origin/{branch}");
+    return behind == "0" ? null : $"'{branch}' is {behind} commit(s) behind origin. Run `git pull` first.";
+}
+
 // ---------- helpers ----------
 
 double Ratio(int part, int whole) => whole == 0 ? 0 : Math.Round((double)part / whole, 2);
@@ -1678,7 +1895,10 @@ List<string> StructureChanges(string baseRef, string specsFolder, List<string> a
 }
 
 string BaseOf(JsonNode config, JsonNode state) =>
-    Str(config, "base") is { Length: > 0 } fromConfig ? fromConfig
+    // Gitflow: a fix built on a release/ or hotfix/ branch goes back into that branch, not into develop.
+    IsGitflow(config) && Str(state, "base") is { } sb && (sb.StartsWith("release/") || sb.StartsWith("hotfix/")) ? sb
+    : IsGitflow(config) ? DevelopOf(config)
+    : Str(config, "base") is { Length: > 0 } fromConfig ? fromConfig
     : Str(state, "base") is { Length: > 0 } fromState ? fromState
     : "main";
 
@@ -2087,7 +2307,7 @@ string? Option(string name)
 
 void Usage()
 {
-    Console.Error.WriteLine("usage: factory start <plan> | fix \"finding\" | fix --file <path> | design | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | final-check | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html]");
+    Console.Error.WriteLine("usage: factory start <plan> | fix \"finding\" | fix --file <path> | design | red <task> --test \"cmd\" | red <task> --skip \"reason\" | check <task> [--test \"cmd\"] | review <task> --pass | review <task> --fail \"findings\" | commit <task> [-m \"msg\"] | status | task <task> | route <task> | stop \"reason\" | finish | open-pr [--dry-run] | final-check | decide --bucket <b> --change \"what\" --metric <m> [--where w] | decide --none \"reason\" | note \"finding for the next spec\" | note --file <path> | note - (stdin) | propose --file <path> | proposals [--count] | proposal <N> --accept | proposal <N> --reject \"reason\" | report [--days N] [--html] | next-number [name] | release start|finish <version> | hotfix start|finish <version> | tag <version>");
     Environment.Exit(1);
 }
 

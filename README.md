@@ -25,6 +25,19 @@ Needs: git, the .NET 10 SDK (one that matches the repo's `global.json`, because 
 
 If a skill name clashes with another plugin, use the full name, e.g. `/methodology:spec`.
 
+## v0.4.1: Final check in CI
+
+When the merge request's pipeline already runs the full test suite, add `"final_check": "ci"` and `"final_check_local": "<command>"` to `.factory/config.json`. `factory final-check` then runs only the local command (what CI can't run, such as Windows-only tests, build and format), not the whole check. The merge request says to merge only on a green pipeline. Without these keys the full check runs on the PC as before.
+
+## v0.4.0: Gitflow guards (ADR-017)
+
+Turn on with `"branching": "gitflow"` in `.factory/config.json` (`/onboard` asks). Without it nothing changes.
+- **One number per spec:** `factory next-number <name>` reads the plans on every branch and reserves the number for every worktree on the PC, so parallel sessions stop colliding. `/spec` uses it in every repo.
+- **Features from develop only:** `/spec` makes `feature/<NNN>-<name>` from develop and pushes it; `factory start` refuses main, another feature, or a plan branch that already holds code. The plan and its code go into develop in one merge request.
+- **Releases and hotfixes:** `/release` walks you through `factory release start|finish <version>`, `factory hotfix start|finish <version>` and `factory tag <version>`. Finish opens the two merge requests Gitflow needs (into main, and back into develop); tag marks main `v<version>` after the merge, for the deploy.
+- **Harness changes:** `/retro` puts context changes on a `harness/*` branch from develop, so main only changes at a release.
+- The settings template allows pushing `feature/*`, `harness/*`, `release/*` and `hotfix/*` branches. Protect develop and main on GitLab/GitHub too.
+
 ## v0.3.3: .NET 10 pinned
 
 `hooks.cs` and `factory.cs` build for `net10.0` whichever SDK runs them, so a newer SDK on the PC can't leave a .NET 11 build in the shared cache ("Could not load System.Runtime, Version=11.0.0.0" in a hook).
@@ -66,11 +79,12 @@ Same flow (spec, spec review, edge cases, test-first tasks, retro gate), less ma
 | `plugins/methodology/skills/spec` | `/spec`: interview, glossary, plan with Given/When/Then, approval checklist |
 | `plugins/methodology/skills/build` | `/build`: one fresh subagent per task, referee, optional per-task project review, review of the whole feature first, review findings fixed in the same build, then one full check with one repair try, PR; one uninterrupted run |
 | `plugins/methodology/skills/retro` | `/retro`: context sync (CLAUDE.md, rules, folder CLAUDE.md), sort what went wrong into a bucket, pick ONE context change, record it with `factory decide`; then accept or reject the waiting context proposals |
+| `plugins/methodology/skills/release` | `/release`: Gitflow release or hotfix step by step (start, test, merge requests into main and develop, tag) |
 | `plugins/methodology/skills/wrap-up` | `/wrap-up`: at the end of a session, propose up to 3 changes to CLAUDE.md, rules or docs, each with evidence (`/build` does this itself) |
 | `plugins/methodology/agents/implementer.md` | Builds one task, test first (proves the test fails with `factory red`) |
 | `plugins/methodology/agents/reuse-scout.md` | Read-only, for `/spec`: does a library we use or a reference project already do this, and how (official docs for the version in use) |
 | `plugins/methodology/agents/design-checker.md` | Read-only, for `/spec`: what the finished design says a screen must show |
-| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, fix, design, final-check, finish (writes the retro), open-pr, decide, report |
+| `plugins/methodology/scripts/factory.cs` | The referee: start (with plan checks and the retro gate), red, check, review, commit, status, stop, fix, design, final-check, finish (writes the retro), open-pr, decide, report, next-number, release, hotfix, tag |
 | `plugins/methodology/scripts/hooks.cs` | Lock the plan, no raw commit, no finishing with open tasks, Windows notification when a build ends or Claude waits |
 | `plugins/methodology/hooks/hooks.json` | When each hook runs (only in onboarded repos) |
 | `plugins/methodology/templates/` | Safety settings and pre-commit hook that `/onboard` copies into a repo |
